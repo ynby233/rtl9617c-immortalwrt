@@ -1,0 +1,11 @@
+{
+  "channel": "personal",
+  "repo": "ynby233/rtl9617c-immortalwrt",
+  "tag": "tyf-personal-asic-image-60cf40969c822cee-49601780692-1",
+  "board": "tianyi,tyfza1-4ge-asic",
+  "device": "asic",
+  "run": 49601780692,
+  "attempt": 1,
+  "size": 20971806,
+  "sha256": "ae4fe127af1c151e2155925f557c923dc808468abbc6ec7ace7112f19a23818a"
+}
