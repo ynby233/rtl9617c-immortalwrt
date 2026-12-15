@@ -23,7 +23,7 @@ def entry(path, device, tag, assets):
         raise ValueError('Image size or remote hash mismatch')
     return dict(channel='personal', repo=os.environ['GITHUB_REPOSITORY'], tag=tag,
                 board='tianyi,tyfza1-4ge' + ('-asic' if device == 'asic' else ''),
-                device=device, run=int(os.environ['GITHUB_RUN_ID']),
+                device=device, asset=asset['id'], run=int(os.environ['GITHUB_RUN_ID']),
                 attempt=int(os.environ['GITHUB_RUN_ATTEMPT']), size=size, sha256=digest)
 
 
