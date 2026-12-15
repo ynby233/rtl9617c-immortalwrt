@@ -1,0 +1,11 @@
+{
+  "channel": "personal",
+  "repo": "ynby233/rtl9617c-immortalwrt",
+  "tag": "tyf-personal-fpga-image-60cf40969c822cee-49614707205-1",
+  "board": "tianyi,tyfza1-4ge",
+  "device": "fpga",
+  "run": 49614707205,
+  "attempt": 1,
+  "size": 21233940,
+  "sha256": "ac3ba6b775eb6b89caf9a14143f4e273d301aa770a1dac00aeae998fe2bfbf8e"
+}
