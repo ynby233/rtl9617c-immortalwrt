@@ -1,0 +1,69 @@
+#!/bin/bash
+set -euo pipefail
+root=$GITHUB_WORKSPACE
+cd "$root/src"
+export TZ=UTC LC_ALL=C CCACHE_DIR="$PWD/.ccache" CCACHE_MAXSIZE=1G
+board=tianyi_tyfza1_4ge
+[[ $DEVICE == fpga ]] || board+=_asic
+out="$root/out/$DEVICE"
+mkdir -p "$out" "$CCACHE_DIR" dl
+if [[ $1 == config ]]; then
+  [[ $(git rev-parse HEAD) == $(jq -r .source <<<"$PLAN") ]]
+  echo "$PLAN" | jq . > "$out/lock.json"
+  jq -r '.feeds|to_entries[]|"src-git \(.key) \(.value[0])^\(.value[1])"' <<<"$PLAN" > feeds.conf
+  git config --global submodule.fetchJobs 4
+  for pass in 1 2 3; do ./scripts/feeds update -a && break; [[ $pass != 3 ]] || exit 1; done
+  while read -r method name url; do
+    [[ $(git -C "feeds/$name" rev-parse HEAD) == "${url##*^}" ]]
+  done < feeds.conf
+  pe=feeds/rtl9617c/rtl9617c-wfo
+  want=$(jq -r .wfo <<<"$PLAN")
+  [[ $(git -C "$pe" rev-parse HEAD) == $(jq -r .baseline_wfo <<<"$PLAN") ]]
+  if [[ $(git -C "$pe" rev-parse HEAD) != "$want" ]]; then
+    git -C "$pe" fetch --depth 1 https://github.com/ynby233/rtl9617c-wfo.git "$want"
+    git -C "$pe" checkout --detach "$want"
+    git -C "$pe" diff "$(jq -r .baseline_wfo <<<"$PLAN")" HEAD > "$out/wfo.patch"
+    ./scripts/feeds update -i rtl9617c
+  fi
+  [[ $(git -C "$pe" rev-parse HEAD) == "$want" ]]
+  git -C feeds/rtl9617c submodule status --recursive > "$out/submodules.txt"
+  ./scripts/feeds install -a
+  cp "$root/ci/common.config" .config
+  printf 'CONFIG_TARGET_rtl9617c_generic_DEVICE_%s=y\n' "$board" >> .config
+  if [[ $(jq -r .config <<<"$PLAN") == personal ]]; then
+    bash tyfza1/install.sh "$DEVICE" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+  fi
+  make defconfig
+  grep -qx "CONFIG_TARGET_rtl9617c_generic_DEVICE_${board}=y" .config
+  for p in kmod-rtl9617c-wfo wpad-mbedtls luci; do grep -qx "CONFIG_PACKAGE_${p}=y" .config; done
+  cp .config "$out/full.config"
+  cp feeds.conf "$out/feeds.lock"
+  ./scripts/diffconfig.sh > "$out/seed.config"
+  exit 0
+fi
+jobs=$(nproc)
+if [[ $MODE == image ]]; then
+  for pass in 1 2 3; do make -j8 download && break; [[ $pass != 3 ]] || exit 1; done
+  make -j"$jobs" || make -j1 V=s
+  folder=bin/targets/rtl9617c/generic
+  shopt -s nullglob
+  upgrade=("$folder"/*-"$board"-squashfs-sysupgrade.itb)
+  recovery=("$folder"/*-"$board"-initramfs-recovery.itb)
+  [[ ${#upgrade[@]} == 1 && ${#recovery[@]} == 1 ]] || { ls -l "$folder"; exit 1; }
+  cp "${upgrade[0]}" "$out/tyfza1-4ge-${DEVICE}-sysupgrade.itb"
+  cp "${recovery[0]}" "$out/tyfza1-4ge-${DEVICE}-recovery.itb"
+  cp "$folder"/*.manifest "$folder"/*.buildinfo "$out/"
+  for f in "$folder"/profiles.json "$folder"/*.bom.cdx.json; do [[ ! -f $f ]] || cp "$f" "$out/"; done
+else
+  make -j"$jobs" tools/install
+  make -j"$jobs" toolchain/install
+  make -j"$jobs" target/compile
+  make -j"$jobs" package/feeds/rtl9617c/rtl9617c-wfo/compile V=s
+  find build_dir -path '*/rtl9617c-wfo-*/firmware/pe-radio.bin' -exec cp '{}' "$out/" \;
+  [[ -s $out/pe-radio.bin ]]
+  if [[ $MODE == wfo ]]; then
+    find bin -name '*rtl9617c-wfo*.apk' -exec cp '{}' "$out/" \;
+    ls "$out"/*wfo*.apk
+  fi
+fi
+cd "$out"; sha256sum ./* > SHA256SUMS

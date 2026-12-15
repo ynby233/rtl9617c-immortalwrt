@@ -1,0 +1,162 @@
+name: TYFZA1 4GE firmware
+run-name: ${{ inputs.source || (github.event.schedule == '45 19 * * 5' && 'personal' || 'master') }} · ${{ inputs.device || 'both' }} · ${{ inputs.mode || 'image' }}
+on:
+  schedule:
+    - cron: '45 19 * * 2'
+    - cron: '45 19 * * 5'
+  workflow_call:
+    inputs:
+      source: {type: string, default: master}
+      device: {type: string, default: both}
+      mode: {type: string, default: image}
+      revision: {type: string}
+      clean: {type: boolean, default: false}
+      publish: {type: boolean, default: false}
+  workflow_dispatch:
+    inputs:
+      source:
+        description: master / personal / experimental/rts / experimental/... / fix/...
+        type: string
+        default: master
+        required: true
+      device:
+        description: TYFZA1 4GE board
+        type: choice
+        options: [both, asic, fpga]
+      mode:
+        description: Full system / WFO packages / PE firmware
+        type: choice
+        options: [image, wfo, pe]
+      revision:
+        description: Optional full source commit SHA
+        type: string
+      clean:
+        description: Bypass all build caches
+        type: boolean
+        default: false
+      publish:
+        description: Publish a versioned Release as well as artifacts
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: tyf-${{ inputs.source || github.event.schedule }}-${{ inputs.device || 'both' }}-${{ inputs.mode || 'image' }}
+  cancel-in-progress: false
+env:
+  MODE: ${{ inputs.mode || 'image' }}
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+jobs:
+  plan:
+    if: github.repository == 'ynby233/rtl9617c-immortalwrt' && github.ref == 'refs/heads/ci'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    outputs:
+      plan: ${{ steps.resolve.outputs.plan }}
+      key: ${{ steps.resolve.outputs.key }}
+      sha: ${{ steps.resolve.outputs.sha }}
+      matrix: ${{ steps.resolve.outputs.matrix }}
+      skip: ${{ steps.resolve.outputs.skip }}
+      tag: ${{ steps.resolve.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEVICE: ${{ inputs.device || 'both' }}
+          REV: ${{ inputs.revision }}
+          SOURCE: ${{ inputs.source || (github.event.schedule == '45 19 * * 5' && 'personal' || 'master') }}
+        run: python3 ci/plan.py
+  build:
+    needs: plan
+    if: needs.plan.outputs.skip != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        device: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      DEVICE: ${{ matrix.device }}
+      PLAN: ${{ needs.plan.outputs.plan }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          path: src
+          persist-credentials: false
+      - name: Prepare native dependencies
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo apt-get update -qq
+          sudo apt-get install -qq -y --no-install-recommends build-essential clang lld llvm dwarves libssl-dev libelf-dev bc flex bison gawk gettext git subversion python3 python3-setuptools rsync unzip zip zstd dos2unix ccache qemu-utils file wget curl libncurses-dev xz-utils libgmp-dev libmpc-dev libmpfr-dev
+          rustup target add aarch64-unknown-linux-musl
+          df -h .
+      - name: Resolve feeds and device config
+        shell: bash
+        run: bash ci/build.sh config 2>&1 | tee config.log
+      - uses: actions/cache@v4
+        if: ${{ !inputs.clean }}
+        with:
+          path: src/dl
+          key: dl-v1-${{ needs.plan.outputs.sha }}-${{ hashFiles('src/feeds.conf') }}
+          restore-keys: dl-v1-
+      - uses: actions/cache@v4
+        if: ${{ !inputs.clean }}
+        with:
+          path: |
+            src/.ccache
+            src/staging_dir/host*
+            src/staging_dir/toolchain-*
+            src/build_dir/toolchain-*
+          key: tc24-${{ needs.plan.outputs.key }}-${{ matrix.device }}-${{ hashFiles('src/.config','src/toolchain/**/Makefile','src/tools/Makefile') }}-${{ needs.plan.outputs.sha }}
+      - name: Compile and verify
+        shell: bash
+        run: bash ci/build.sh compile 2>&1 | tee build.log
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-${{ matrix.device }}
+          path: |
+            config.log
+            build.log
+            out/*/full.config
+            out/*/lock.json
+          retention-days: 10
+      - uses: actions/upload-artifact@v4
+        with:
+          name: result-${{ matrix.device }}
+          path: out/${{ matrix.device }}/
+          if-no-files-found: error
+          retention-days: 21
+  release:
+    needs: [plan, build]
+    if: github.event_name == 'schedule' || inputs.publish
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: result-*
+          path: artifacts
+      - name: Publish matched images and metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          SOURCE_SHA: ${{ needs.plan.outputs.sha }}
+          CHANNEL: ${{ needs.plan.outputs.key }}
+        run: |
+          mkdir public
+          for dir in artifacts/result-*; do
+            (cd "$dir" && sha256sum -c SHA256SUMS)
+            cp "$dir"/*.itb public/ 2>/dev/null || [[ $MODE != image ]]
+            tar -czf "public/${dir##*/}.tar.gz" -C "$dir" .
+          done
+          (cd public && sha256sum * > SHA256SUMS)
+          opts=(--latest=false)
+          if [[ $CHANNEL != master && $CHANNEL != personal || $MODE != image ]]; then opts+=(--prerelease); fi
+          gh release create "$TAG" public/* -R "$GITHUB_REPOSITORY" --target "$SOURCE_SHA" --title "$TAG" "${opts[@]}" --notes "Source $SOURCE_SHA · CI $GITHUB_SHA · run $GITHUB_RUN_ID. Verify board and SHA256 before flashing."
