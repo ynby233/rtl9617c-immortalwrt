@@ -99,13 +99,13 @@ jobs:
         shell: bash
         run: bash ci/build.sh config 2>&1 | tee config.log
       - uses: actions/cache@v4
-        if: ${{ !inputs.clean }}
+        if: ${{ !inputs.clean && env.MODE != 'pe' }}
         with:
           path: src/dl
           key: dl-v1-${{ needs.plan.outputs.sha }}-${{ hashFiles('src/feeds.conf') }}
           restore-keys: dl-v1-
       - uses: actions/cache@v4
-        if: ${{ !inputs.clean }}
+        if: ${{ !inputs.clean && env.MODE != 'pe' }}
         with:
           path: |
             src/.ccache
@@ -133,12 +133,16 @@ jobs:
           if-no-files-found: error
           retention-days: 21
   release:
+    concurrency: tyf-release-${{ needs.plan.outputs.key }}
     needs: [plan, build]
     if: github.event_name == 'schedule' || inputs.publish
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           pattern: result-*
@@ -160,3 +164,9 @@ jobs:
           opts=(--latest=false)
           if [[ $CHANNEL != master && $CHANNEL != personal || $MODE != image ]]; then opts+=(--prerelease); fi
           gh release create "$TAG" public/* -R "$GITHUB_REPOSITORY" --target "$SOURCE_SHA" --title "$TAG" "${opts[@]}" --notes "Source $SOURCE_SHA · CI $GITHUB_SHA · run $GITHUB_RUN_ID. Verify board and SHA256 before flashing."
+      - name: Advance personal update feed
+        if: needs.plan.outputs.key == 'personal' && env.MODE == 'image' && !inputs.revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: python3 ci/index.py

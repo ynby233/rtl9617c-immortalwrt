@@ -36,6 +36,9 @@ if [[ $1 == config ]]; then
   make defconfig
   grep -qx "CONFIG_TARGET_rtl9617c_generic_DEVICE_${board}=y" .config
   for p in kmod-rtl9617c-wfo wpad-mbedtls luci; do grep -qx "CONFIG_PACKAGE_${p}=y" .config; done
+  if [[ $(jq -r .config <<<"$PLAN") == personal ]]; then
+    grep -qx 'CONFIG_PACKAGE_luci-app-tyf-update=y' .config
+  fi
   cp .config "$out/full.config"
   cp feeds.conf "$out/feeds.lock"
   ./scripts/diffconfig.sh > "$out/seed.config"
@@ -52,9 +55,18 @@ if [[ $MODE == image ]]; then
   [[ ${#upgrade[@]} == 1 && ${#recovery[@]} == 1 ]] || { ls -l "$folder"; exit 1; }
   cp "${upgrade[0]}" "$out/tyfza1-4ge-${DEVICE}-sysupgrade.itb"
   cp "${recovery[0]}" "$out/tyfza1-4ge-${DEVICE}-recovery.itb"
+  if [[ $(jq -r .config <<<"$PLAN") == personal ]]; then
+    grep -q '^luci-app-tyf-update ' "$folder"/*.manifest
+  fi
   cp "$folder"/*.manifest "$folder"/*.buildinfo "$out/"
   for f in "$folder"/profiles.json "$folder"/*.bom.cdx.json; do [[ ! -f $f ]] || cp "$f" "$out/"; done
 else
+  if [[ $MODE == pe ]]; then
+    make -C feeds/rtl9617c/rtl9617c-wfo/firmware LINUX_DIR="$PWD/target/linux/rtl9617c/files-6.18" clean all
+    cp feeds/rtl9617c/rtl9617c-wfo/firmware/pe-radio.bin "$out/"
+    cd "$out"; sha256sum ./* > SHA256SUMS
+    exit 0
+  fi
   make -j"$jobs" tools/install
   make -j"$jobs" toolchain/install
   make -j"$jobs" target/compile
