@@ -28,6 +28,22 @@ valid() {
 newer() { [ "$run" -gt "$installed" ] || { [ "$run" -eq "$installed" ] && [ "$attempt" -gt "$current_attempt" ]; }; }
 checksum() { [ "$(wc -c < "$1")" -eq "$size" ] && [ "$(sha256sum "$1" | cut -d' ' -f1)" = "$hash" ]; }
 get() { curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 8 --max-time "$1" --max-filesize "$2" -o "$3" "$4"; }
+fetch_image() {
+ # Prefer the release API on networks where github.com itself is unreliable.
+ # Old index entries do not have the optional ID, so resolve it by exact tag.
+ asset=$(field pending asset 2>/dev/null || :)
+ name="tyfza1-4ge-$device-sysupgrade.itb"
+ if [ -z "$asset" ] && get 12 524288 release "https://api.github.com/repos/$repo/releases/tags/$tag"; then
+  asset=$(jsonfilter -i release -e "@.assets[@.name='$name'].id" 2>/dev/null || :)
+ fi
+ case "$asset" in
+  ''|*[!0-9]*) ;;
+  *) if curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 12 \
+      --max-time 116 --max-filesize "$size" -H 'Accept: application/octet-stream' \
+      -o part "https://api.github.com/repos/$repo/releases/assets/$asset"; then return 0; fi;;
+ esac
+ get 108 "$size" part "https://github.com/$repo/releases/download/$tag/$name"
+}
 if [ -d lock ] && [ -s lock/pid ] && ! kill -0 "$(cat lock/pid)" 2>/dev/null; then
  rm -f lock/pid; rmdir lock
 fi
@@ -47,7 +63,7 @@ case "${1:-}" in
   rm -f ready failed
   ( trap 'rm -f part lock/pid; rmdir lock' EXIT
     while [ "$(cat lock/pid)" = "$$" ]; do sleep 1; done
-    if get 240 "$size" part "https://github.com/$repo/releases/download/$tag/tyfza1-4ge-$device-sysupgrade.itb" && checksum part; then
+    if fetch_image && checksum part; then
       mv part "$image" && mv pending ready
     else touch failed; fi
   ) </dev/null >/dev/null 2>&1 &
