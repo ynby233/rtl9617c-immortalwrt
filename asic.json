@@ -1,12 +1,12 @@
 {
   "channel": "personal",
   "repo": "ynby233/rtl9617c-immortalwrt",
-  "tag": "tyf-personal-both-image-741dc9f1d90c24ce-49626111288-1",
+  "tag": "tyf-personal-both-image-5c81646911206581-49647255808-1",
   "board": "tianyi,tyfza1-4ge-asic",
   "device": "asic",
-  "asset": 886979416,
-  "run": 49626111288,
+  "asset": 887408778,
+  "run": 49647255808,
   "attempt": 1,
-  "size": 20971806,
-  "sha256": "1dc34f66e6870b1b290875b0d2ff84d17ef01f8c2cb675018eb1a2096a5e6341"
+  "size": 21233950,
+  "sha256": "af298919f989b93103497b2461a60804d7e6bd7cad4664c88d3c1bd6f644c83f"
 }
