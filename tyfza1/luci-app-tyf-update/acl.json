@@ -1,0 +1,15 @@
+{
+  "luci-app-tyf-update": {
+    "description": "Check and stage personal TYFZA1 images in the LuCI flash view",
+    "read": {"uci": ["tyfupdate"]},
+    "write": {
+      "uci": ["tyfupdate"],
+      "file": {
+        "/usr/libexec/tyf-update check": ["exec"],
+        "/usr/libexec/tyf-update fetch": ["exec"],
+        "/usr/libexec/tyf-update status": ["exec"],
+        "/usr/libexec/tyf-update verify": ["exec"]
+      }
+    }
+  }
+}

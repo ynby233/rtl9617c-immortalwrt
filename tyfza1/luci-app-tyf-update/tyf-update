@@ -1,0 +1,61 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+set -eu
+umask 077
+state=/tmp/tyf-update
+image=/tmp/firmware.bin
+mkdir -p "$state"
+cd "$state"
+read -r device installed current_attempt < /rom/etc/tyf-build
+board=$(cat /tmp/sysinfo/board_name)
+case "$board:$device" in
+ tianyi,tyfza1-4ge:fpga|tianyi,tyfza1-4ge-asic:asic) ;;
+ *) echo 'Board does not match installed image' >&2; exit 1;;
+esac
+repo=$(uci -q get tyfupdate.main.repo)
+case "$repo" in *[!A-Za-z0-9_./-]*|*..*|/*|*/|*/*/*) exit 1;; */*) ;; *) exit 1;; esac
+field() { jsonfilter -i "$1" -e "@.$2"; }
+valid() {
+ [ "$(field "$1" channel)" = personal ] && [ "$(field "$1" board)" = "$board" ] &&
+ [ "$(field "$1" repo)" = "$repo" ] && [ "$(field "$1" device)" = "$device" ] || return 1
+ run=$(field "$1" run); attempt=$(field "$1" attempt); hash=$(field "$1" sha256)
+ size=$(field "$1" size); tag=$(field "$1" tag)
+ printf '%s\n' "$hash" | grep -Eq '^[a-f0-9]{64}$' || return 1
+ printf '%s\n' "$tag" | grep -Eq '^tyf-personal-(both|asic|fpga)-image-[0-9a-f-]+$' || return 1
+ for v in "$run" "$attempt" "$size"; do case "$v" in ''|*[!0-9]*) return 1;; esac; done
+ [ "$size" -gt 1048576 ] && [ "$size" -le 134217728 ] || return 1
+}
+newer() { [ "$run" -gt "$installed" ] || { [ "$run" -eq "$installed" ] && [ "$attempt" -gt "$current_attempt" ]; }; }
+checksum() { [ "$(wc -c < "$1")" -eq "$size" ] && [ "$(sha256sum "$1" | cut -d' ' -f1)" = "$hash" ]; }
+get() { curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 8 --max-time "$1" --max-filesize "$2" -o "$3" "$4"; }
+if [ -d lock ] && [ -s lock/pid ] && ! kill -0 "$(cat lock/pid)" 2>/dev/null; then
+ rm -f lock/pid; rmdir lock
+fi
+case "${1:-}" in
+ check)
+  [ ! -d lock ] || exit 3
+  get 20 16384 "index.$$" "https://raw.githubusercontent.com/$repo/updates/$device.json" || { rm -f "index.$$"; exit 2; }
+  valid "index.$$" || { rm -f "index.$$"; exit 4; }
+  mv "index.$$" candidate
+  if newer; then mode=available; else mode=current; fi
+  echo "$mode $device $installed $current_attempt $run $attempt $size $hash";;
+ fetch)
+  valid candidate && newer || exit 4
+  mkdir lock || exit 3
+  echo $$ > lock/pid
+  cp candidate pending
+  rm -f ready failed
+  ( trap 'rm -f part lock/pid; rmdir lock' EXIT
+    while [ "$(cat lock/pid)" = "$$" ]; do sleep 1; done
+    if get 240 "$size" part "https://github.com/$repo/releases/download/$tag/tyfza1-4ge-$device-sysupgrade.itb" && checksum part; then
+      mv part "$image" && mv pending ready
+    else touch failed; fi
+  ) </dev/null >/dev/null 2>&1 &
+  echo $! > lock/pid;;
+ status)
+  if [ -e ready ]; then echo ready; elif [ -d lock ]; then echo pending; else echo failed; fi;;
+ verify)
+  valid ready && newer && checksum "$image" || exit 5
+  echo "$hash";;
+ *) exit 2;;
+esac

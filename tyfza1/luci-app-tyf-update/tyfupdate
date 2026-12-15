@@ -1,0 +1,2 @@
+config updates 'main'
+	option repo 'ynby233/rtl9617c-immortalwrt'
