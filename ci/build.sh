@@ -27,6 +27,39 @@ if [[ $1 == config ]]; then
   fi
   [[ $(git -C "$pe" rev-parse HEAD) == "$want" ]]
   git -C feeds/rtl9617c submodule status --recursive > "$out/submodules.txt"
+  # The pinned Rust CI LLVM object was retired. Supply its exact rustup
+  # compiler and musl target instead, leaving package Cargo.lock files intact.
+  rust=feeds/packages/lang/rust/Makefile
+  if grep -q '^PKG_VERSION:=1[.]96[.]1$' "$rust" && grep -q 'llvm.download-ci-llvm=true' "$rust"; then
+    rustup toolchain install 1.96.1 --profile minimal --target aarch64-unknown-linux-musl
+    rustup default 1.96.1
+    rustc -Vv > "$out/rust-version.txt"
+    grep -q '^release: 1.96.1$' "$out/rust-version.txt"
+    hostbin=$(dirname "$(rustup which cargo)")
+    test -d "$(rustc --print sysroot)/lib/rustlib/aarch64-unknown-linux-musl/lib"
+    sed -i '/^define Host\/Compile/,$d' "$rust"
+    cat >> "$rust" <<'RUST'
+define Host/Configure
+	@true
+endef
+
+define Host/Compile
+	@true
+endef
+
+define Host/Install
+	$(INSTALL_DIR) $(STAGING_DIR_HOSTPKG)/bin
+	ln -sf @RUSTBIN@/cargo $(STAGING_DIR_HOSTPKG)/bin/cargo
+	ln -sf @RUSTBIN@/rustc $(STAGING_DIR_HOSTPKG)/bin/rustc
+	ln -sf @RUSTBIN@/rustdoc $(STAGING_DIR_HOSTPKG)/bin/rustdoc
+endef
+
+$(eval $(call HostBuild))
+$(eval $(call BuildPackage,rust))
+RUST
+    sed -i "s|@RUSTBIN@|$hostbin|g" "$rust"
+    git -C feeds/packages diff -- lang/rust/Makefile > "$out/rust-host.patch"
+  fi
   ./scripts/feeds install -a
   cp "$root/ci/common.config" .config
   printf 'CONFIG_TARGET_rtl9617c_generic_DEVICE_%s=y\n' "$board" >> .config
