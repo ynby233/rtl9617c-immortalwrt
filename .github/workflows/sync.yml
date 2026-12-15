@@ -1,0 +1,27 @@
+name: Sync source branches
+on:
+  schedule:
+    - cron: '17 18 * * *'
+  workflow_dispatch:
+    inputs:
+      preview:
+        description: Check only
+        type: boolean
+        default: true
+permissions:
+  contents: write
+concurrency: tyfza1-sync
+jobs:
+  sync:
+    if: github.ref == 'refs/heads/ci' && github.repository == 'ynby233/rtl9617c-immortalwrt'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Fast-forward mirror and merge only clean updates
+        run: python3 ci/sync.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREVIEW: ${{ inputs.preview || false }}
