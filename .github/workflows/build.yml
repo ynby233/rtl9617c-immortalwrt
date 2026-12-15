@@ -91,9 +91,11 @@ jobs:
       - name: Prepare native dependencies
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          sudo apt-get update -qq
-          sudo apt-get install -qq -y --no-install-recommends build-essential clang lld llvm dwarves libssl-dev libelf-dev bc flex bison gawk gettext git subversion python3 python3-setuptools rsync unzip zip zstd dos2unix ccache qemu-utils file wget curl libncurses-dev xz-utils libgmp-dev libmpc-dev libmpfr-dev
-          rustup target add aarch64-unknown-linux-musl
+          # Use only the signed Ubuntu archive for native packages.
+          test -s /etc/apt/sources.list.d/ubuntu.sources
+          apt_opts=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o Acquire::Retries=4)
+          sudo apt-get "${apt_opts[@]}" update -qq
+          sudo apt-get "${apt_opts[@]}" install -qq -y --no-install-recommends build-essential clang lld llvm dwarves libssl-dev libelf-dev bc flex bison gawk gettext git subversion python3 python3-setuptools rsync unzip zip zstd dos2unix ccache qemu-utils file wget curl libncurses-dev xz-utils libgmp-dev libmpc-dev libmpfr-dev
           df -h .
       - name: Resolve feeds and device config
         shell: bash
