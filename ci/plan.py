@@ -63,8 +63,21 @@ def plan():
     skip = False
     if weekly:
         tags = api(f'{repo}/git/matching-refs/tags/{tag}')
-        skip = any(t['ref'] == 'refs/tags/' + tag for t in tags)
-    if not weekly:
+        # A manual publication of the same content also satisfies a scheduled run.
+        # Require published artifacts, not just a tag left by an interrupted release.
+        for t in tags:
+            candidate = t['ref'].removeprefix('refs/tags/')
+            if not (candidate == tag or candidate.startswith(tag + '-')):
+                continue
+            try:
+                release = api(f'{repo}/releases/tags/{candidate}')
+            except subprocess.CalledProcessError:
+                continue
+            images = {a['name'] for a in release['assets'] if a['state'] == 'uploaded'}
+            if not release['draft'] and all(f'tyfza1-4ge-{b}-sysupgrade.itb' in images for b in ('asic', 'fpga')):
+                skip = True
+                break
+    if not weekly or not skip:
         tag += '-' + env['GITHUB_RUN_ID'] + '-' + env['GITHUB_RUN_ATTEMPT']
     targets = ['asic', 'fpga'] if dev == 'both' else [dev]
     plan = dict(spec, branch=lab, tag=tag, ci=env['GITHUB_SHA'], fingerprint=ident)

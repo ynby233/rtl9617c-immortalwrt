@@ -59,7 +59,7 @@ jobs:
       skip: ${{ steps.resolve.outputs.skip }}
       tag: ${{ steps.resolve.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with: {persist-credentials: false}
       - id: resolve
         env:
@@ -81,9 +81,9 @@ jobs:
       DEVICE: ${{ matrix.device }}
       PLAN: ${{ needs.plan.outputs.plan }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with: {persist-credentials: false}
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           ref: ${{ needs.plan.outputs.sha }}
           path: src
@@ -100,13 +100,13 @@ jobs:
       - name: Resolve feeds and device config
         shell: bash
         run: bash ci/build.sh config 2>&1 | tee config.log
-      - uses: actions/cache@v4
+      - uses: actions/cache@v5
         if: ${{ !inputs.clean && env.MODE != 'pe' }}
         with:
           path: src/dl
           key: dl-v1-${{ needs.plan.outputs.sha }}-${{ hashFiles('src/feeds.conf') }}
           restore-keys: dl-v1-
-      - uses: actions/cache@v4
+      - uses: actions/cache@v5
         if: ${{ !inputs.clean && env.MODE != 'pe' }}
         with:
           path: |
@@ -119,7 +119,7 @@ jobs:
         shell: bash
         run: bash ci/build.sh compile 2>&1 | tee build.log
       - if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: logs-${{ matrix.device }}
           path: |
@@ -128,7 +128,7 @@ jobs:
             out/*/full.config
             out/*/lock.json
           retention-days: 10
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: result-${{ matrix.device }}
           path: out/${{ matrix.device }}/
@@ -142,10 +142,10 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           pattern: result-*
           path: artifacts
