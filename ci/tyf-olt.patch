@@ -1,6 +1,6 @@
 --- a/fttr/src/crates/fttr-core/src/tianyi_fpga.rs
 +++ b/fttr/src/crates/fttr-core/src/tianyi_fpga.rs
-@@ -563,8 +563,8 @@
+@@ -563,14 +563,29 @@
      }
  }
  
@@ -11,12 +11,12 @@
          let mut req = CaneFpgaReg { addr, val: 0 };
          let ret = unsafe { libc::ioctl(self.file.as_raw_fd(), IOC_READ as _, &mut req) };
          if ret < 0 {
-@@ -572,7 +572,22 @@
+             return Err(io::Error::last_os_error());
          }
          Ok(req.val)
-     }
++    }
 +}
- 
++
 +impl CaneBus for CaneDevice {
 +    fn read_reg(&mut self, addr: u32) -> io::Result<u32> {
 +        let value = self.read_word(addr)?;
@@ -29,8 +29,27 @@
 +        }
 +        // Existing driver waits for the hardware ACK within the ioctl.
 +        self.read_word(0x40073)
-+    }
-+
+     }
+ 
      fn write_reg(&mut self, addr: u32, val: u32) -> io::Result<()> {
-         let req = CaneFpgaReg { addr, val };
-         let ret = unsafe { libc::ioctl(self.file.as_raw_fd(), IOC_WRITE as _, &req) };
+@@ -1624,7 +1639,19 @@
+                 Ok(())
+             }
+             FpgaGeneration::Umm1001mAsic => {
+-                self.write_asic_tcont_dba(hw_slot, 0, 0, 0x003c, 0x003c)?;
++                // Lab only. Keep the optical owner responsible for all writes.
++                let trial = std::fs::read_to_string("/var/run/fttr-asic-lab/case").unwrap_or_default();
++                let case = trial.trim();
++                let mode = if case.starts_with("mode13") { 0x13 } else { 0x1b };
++                if self.bus.read_reg(REG_OMCI_MODE)? != mode {
++                    self.bus.write_reg(REG_OMCI_MODE, mode)?;
++                }
++                let (rf, ra, rm) = match case {
++                    "fixed" | "mode13-fixed" => (60, 0, 60),
++                    "floor" | "mode13-floor" => (0, 128, 128),
++                    _ => (0, 60, 60),
++                };
++                self.write_asic_tcont_dba(hw_slot, 0, rf, ra, rm)?;
+                 self.write_asic_tcont_dba(hw_slot, 1, 0, 0x0000, 0x4bf0)
+             }
+             FpgaGeneration::CaneGen2 => {
