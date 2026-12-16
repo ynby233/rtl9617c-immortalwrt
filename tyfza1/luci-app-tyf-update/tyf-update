@@ -21,7 +21,16 @@ valid() {
  run=$(field "$1" run); attempt=$(field "$1" attempt); hash=$(field "$1" sha256)
  size=$(field "$1" size); tag=$(field "$1" tag)
  printf '%s\n' "$hash" | grep -Eq '^[a-f0-9]{64}$' || return 1
- printf '%s\n' "$tag" | grep -Eq '^tyf-personal-(both|asic|fpga)-image-[0-9a-f-]+$' || return 1
+ name="tyfza1-4ge-$device-sysupgrade.itb"
+ stamp=$(field "$1" release_tag 2>/dev/null || :)
+ if [ -n "$stamp" ]; then tag=$stamp; fi
+ if printf '%s\n' "$tag" | grep -Eq '^[0-9]{8}-[0-9]{4}$'; then
+  upper=$(printf '%s' "$device" | tr 'a-z' 'A-Z')
+  name=$(field "$1" filename)
+  [ "$name" = "TYFZA1-4GE-$tag-Personal-$upper.itb" ] || return 1
+ elif printf '%s\n' "$tag" | grep -Eq "^tyf-personal-(both|$device)-image-[0-9a-f-]+$"; then
+  stamp=legacy
+ else return 1; fi
  for v in "$run" "$attempt" "$size"; do case "$v" in ''|*[!0-9]*) return 1;; esac; done
  [ "$size" -gt 1048576 ] && [ "$size" -le 134217728 ] || return 1
 }
@@ -32,7 +41,6 @@ fetch_image() {
  # Prefer the release API on networks where github.com itself is unreliable.
  # Old index entries do not have the optional ID, so resolve it by exact tag.
  asset=$(field pending asset 2>/dev/null || :)
- name="tyfza1-4ge-$device-sysupgrade.itb"
  if [ -z "$asset" ] && get 12 524288 release "https://api.github.com/repos/$repo/releases/tags/$tag"; then
   asset=$(jsonfilter -i release -e "@.assets[@.name='$name'].id" 2>/dev/null || :)
  fi
@@ -54,7 +62,8 @@ case "${1:-}" in
   valid "index.$$" || { rm -f "index.$$"; exit 4; }
   mv "index.$$" candidate
   if newer; then mode=available; else mode=current; fi
-  echo "$mode $device $installed $current_attempt $run $attempt $size $hash";;
+  mydate=$(cat /rom/etc/tyf-date 2>/dev/null || echo legacy)
+  echo "$mode $device $installed $current_attempt $run $attempt $size $hash $mydate $stamp";;
  fetch)
   valid candidate && newer || exit 4
   mkdir lock || exit 3

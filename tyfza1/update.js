@@ -51,12 +51,14 @@ async function tyfDownload(size, sha256sum) {
 async function tyfCheck(view, capacity, overlay, ev) {
     try {
         const repo = await tyfGet('tyfupdate', 'main', 'repo');
-        const [state, board, current, oldAttempt, next, attempt, size, hash] = (await tyfRun('check')).split(' ');
+        const [state, board, current, oldAttempt, next, attempt, size, hash, previousDate, newDate] = (await tyfRun('check')).split(' ');
         if (state === 'current') return ui.addNotification(null, E('p', '当前已是最新自用版。'), 'info');
         if (state !== 'available' || !/^[a-f0-9]{64}$/.test(hash)) throw new Error('更新清单格式无效。');
+        const display = (value, fallback) => /^\d{8}-\d{4}$/.test(value) ?
+            value.replace(/^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})$/, '$1-$2-$3 $4:$5') : fallback;
         ui.showModal('发现新的自用固件', [
             E('p', [repo + ' · TYFZA1 4GE ' + board.toUpperCase()]),
-            E('p', [current + '.' + oldAttempt + ' → ' + next + '.' + attempt + ' · ' + (+size/1048576).toFixed(1) + ' MiB']),
+            E('p', [display(previousDate, '已安装版') + ' → ' + display(newDate, '旧格式版本') + '（北京时间）' + ' · ' + (+size/1048576).toFixed(1) + ' MiB']),
             E('p', [E('a', {href:'https://github.com/' + repo + '/actions/runs/' + next, target:'_blank', rel:'noopener'}, '查看构建记录')]),
             E('p', '建议先备份。下载校验后仍需在系统升级页确认才会写入。'),
             E('div', {class:'right'}, [E('button', {class:'btn', click:ui.hideModal}, '取消'), ' ',
