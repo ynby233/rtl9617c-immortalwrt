@@ -44,6 +44,7 @@ jobs:
           exec aarch64-linux-gnu-gcc -nostdlib -L"$d" -pie "$d/Scrt1.o" "$d/crti.o" "$@" -Wl,-Bdynamic -lgcc_s -lc -lgcc "$d/crtn.o" -Wl,--dynamic-linker=/lib/ld-musl-aarch64.so.1
           EOF
           chmod +x "$base/linker"
+          export CFLAGS_aarch64_unknown_linux_musl="-nostdinc -isystem $base/include -isystem $(aarch64-linux-gnu-gcc -print-file-name=include) -U_FORTIFY_SOURCE"
           export RUSTFLAGS="-C linker=$base/linker -C target-feature=-crt-static -C link-self-contained=no -C relocation-model=pic"
           cargo build --release --locked --target aarch64-unknown-linux-musl --no-default-features --features platform-tianyi-tyfza1,all-devices,acs-bridge,mqtt-bridge,allocator-mimalloc --bin fttrd
           cd target/aarch64-unknown-linux-musl/release
