@@ -1,0 +1,47 @@
+name: TYFZA1 FTTR diagnostics
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 26
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          repository: LazuliKao/openwrt-fttr
+          ref: c6d6dc46157fc52aa93b22fce327549e362f328b
+          path: upstream
+          persist-credentials: false
+      - name: Prepare the pinned target
+        run: |
+          cd upstream
+          git apply ../ci/tyf-olt.patch
+          rustup toolchain install 1.96.1 --profile minimal --target aarch64-unknown-linux-musl
+          rustup default 1.96.1
+          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o Acquire::Retries=4 update -qq
+          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o Acquire::Retries=4 install -y gcc-aarch64-linux-gnu
+      - name: Build ARM64 FTTR service
+        working-directory: upstream/fttr/src
+        env:
+          CC_aarch64_unknown_linux_musl: aarch64-linux-gnu-gcc
+          AR_aarch64_unknown_linux_musl: aarch64-linux-gnu-ar
+          CARGO_NET_GIT_FETCH_WITH_CLI: true
+          CARGO_PROFILE_RELEASE_LTO: 'false'
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '8'
+        run: |
+          export RUSTFLAGS="-C linker=rust-lld -C target-feature=-crt-static -C link-arg=-dynamic -L native=$(rustc --print sysroot)/lib/rustlib/aarch64-unknown-linux-musl/lib/self-contained -L native=$(dirname $(aarch64-linux-gnu-gcc -print-libgcc-file-name)) -L native=/usr/aarch64-linux-gnu/lib -C link-arg=--dynamic-linker=/lib/ld-musl-aarch64.so.1"
+          cargo build --release --locked --target aarch64-unknown-linux-musl --no-default-features --features platform-tianyi-tyfza1,all-devices,acs-bridge,mqtt-bridge,allocator-mimalloc --bin fttrd
+          cd target/aarch64-unknown-linux-musl/release
+          readelf -d fttrd | grep NEEDED
+          sha256sum fttrd > SHA256SUMS
+      - uses: actions/upload-artifact@v6
+        with:
+          name: fttr-asic-test
+          retention-days: 7
+          path: |
+            upstream/fttr/src/target/aarch64-unknown-linux-musl/release/fttrd
+            upstream/fttr/src/target/aarch64-unknown-linux-musl/release/SHA256SUMS

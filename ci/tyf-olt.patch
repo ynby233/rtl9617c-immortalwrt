@@ -1,0 +1,36 @@
+--- a/fttr/src/crates/fttr-core/src/tianyi_fpga.rs
++++ b/fttr/src/crates/fttr-core/src/tianyi_fpga.rs
+@@ -563,8 +563,8 @@
+     }
+ }
+ 
+-impl CaneBus for CaneDevice {
+-    fn read_reg(&mut self, addr: u32) -> io::Result<u32> {
++impl CaneDevice {
++    fn read_word(&self, addr: u32) -> io::Result<u32> {
+         let mut req = CaneFpgaReg { addr, val: 0 };
+         let ret = unsafe { libc::ioctl(self.file.as_raw_fd(), IOC_READ as _, &mut req) };
+         if ret < 0 {
+@@ -572,7 +572,22 @@
+         }
+         Ok(req.val)
+     }
++}
+ 
++impl CaneBus for CaneDevice {
++    fn read_reg(&mut self, addr: u32) -> io::Result<u32> {
++        let value = self.read_word(addr)?;
++        // Compatibility for the UMM1001M character driver returning the
++        // trigger read instead of the indirect 0x408 table response.
++        // Restrict this workaround to the ONU state table on a known ASIC.
++        if !(0x40800..=0x408ff).contains(&addr) || value != 0 ||
++            !detected_generation().is_some_and(|gen| gen.is_asic()) {
++            return Ok(value);
++        }
++        // Existing driver waits for the hardware ACK within the ioctl.
++        self.read_word(0x40073)
++    }
++
+     fn write_reg(&mut self, addr: u32, val: u32) -> io::Result<()> {
+         let req = CaneFpgaReg { addr, val };
+         let ret = unsafe { libc::ioctl(self.file.as_raw_fd(), IOC_WRITE as _, &req) };
