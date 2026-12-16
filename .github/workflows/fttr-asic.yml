@@ -36,9 +36,8 @@ jobs:
           # Use Zig's musl sysroot for both C dependencies and Rust dynamic CRT/linking.
           python3 -m pip install --disable-pip-version-check ziglang==0.14.1
           z=$(python3 -c 'import ziglang,pathlib; print(pathlib.Path(ziglang.__file__).parent/"zig")')
-          printf '#!/bin/sh\nexec "%s" cc -target aarch64-linux-musl -fno-sanitize=all "$@"\n' "$z" > "$RUNNER_TEMP/cc-musl"
+          printf '#!/bin/bash\nargs=()\nfor x in "$@"; do case "$x" in -lgcc_s|--target=aarch64-unknown-linux-musl) continue;; esac;args+=("$x");done\nexec "%s" cc -target aarch64-linux-musl -fno-sanitize=all "${args[@]}"\n' "$z" > "$RUNNER_TEMP/cc-musl"
           chmod +x "$RUNNER_TEMP/cc-musl"
-          export CC_aarch64_unknown_linux_musl="$RUNNER_TEMP/cc-musl"
           export RUSTFLAGS="-C linker=$RUNNER_TEMP/cc-musl -C target-feature=-crt-static -C link-arg=-Wl,--dynamic-linker=/lib/ld-musl-aarch64.so.1 -C link-arg=-Wl,--as-needed -L native=$RUNNER_TEMP/musl"
           mkdir -p "$RUNNER_TEMP/musl"
           ln -s "$(aarch64-linux-gnu-gcc -print-file-name=libgcc_s.so.1)" "$RUNNER_TEMP/musl/libgcc_s.so"
