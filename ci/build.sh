@@ -26,6 +26,9 @@ if [[ $1 == config ]]; then
     ./scripts/feeds update -i rtl9617c
   fi
   [[ $(git -C "$pe" rev-parse HEAD) == "$want" ]]
+  if [[ $CHANNEL == Personal ]]; then
+    bash "$root/ci/apply-wfo.sh" "$pe" "$out"
+  fi
   git -C feeds/rtl9617c submodule status --recursive > "$out/submodules.txt"
   # The pinned Rust CI LLVM object was retired. Supply its exact rustup
   # compiler and musl target instead, leaving package Cargo.lock files intact.
@@ -86,8 +89,9 @@ if [[ $MODE == image ]]; then
   upgrade=("$folder"/*-"$board"-squashfs-sysupgrade.itb)
   recovery=("$folder"/*-"$board"-initramfs-recovery.itb)
   [[ ${#upgrade[@]} == 1 && ${#recovery[@]} == 1 ]] || { ls -l "$folder"; exit 1; }
-  cp "${upgrade[0]}" "$out/tyfza1-4ge-${DEVICE}-sysupgrade.itb"
-  cp "${recovery[0]}" "$out/tyfza1-4ge-${DEVICE}-recovery.itb"
+  name="TYFZA1-4GE-$TYF_STAMP-$CHANNEL-${DEVICE^^}"
+  cp "${upgrade[0]}" "$out/$name.itb"
+  cp "${recovery[0]}" "$out/$name-Recovery.itb"
   if [[ $(jq -r .config <<<"$PLAN") == personal ]]; then
     grep -q '^luci-app-tyf-update ' "$folder"/*.manifest
   fi
@@ -97,7 +101,7 @@ else
   if [[ $MODE == pe ]]; then
     make -C feeds/rtl9617c/rtl9617c-wfo/firmware LINUX_DIR="$PWD/target/linux/rtl9617c/files-6.18" clean all
     cp feeds/rtl9617c/rtl9617c-wfo/firmware/pe-radio.bin "$out/"
-    cd "$out"; sha256sum ./* > SHA256SUMS
+    cd "$out"; find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
     exit 0
   fi
   make -j"$jobs" tools/install
@@ -111,4 +115,4 @@ else
     ls "$out"/*wfo*.apk
   fi
 fi
-cd "$out"; sha256sum ./* > SHA256SUMS
+cd "$out"; find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS

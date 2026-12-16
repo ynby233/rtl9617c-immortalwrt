@@ -1,8 +1,7 @@
 name: TYFZA1 4GE firmware
-run-name: ${{ inputs.source || (github.event.schedule == '45 19 * * 5' && 'personal' || 'master') }} · ${{ inputs.device || 'both' }} · ${{ inputs.mode || 'image' }}
+run-name: ${{ inputs.source || 'release' }} · ${{ inputs.device || 'both' }} · ${{ inputs.mode || 'image' }}
 on:
   schedule:
-    - cron: '45 19 * * 2'
     - cron: '45 19 * * 5'
   workflow_call:
     inputs:
@@ -15,33 +14,34 @@ on:
   workflow_dispatch:
     inputs:
       source:
-        description: master / personal / experimental/rts / experimental/... / fix/...
+        description: release = four-image batch. master, personal, experimental/NAME or fix/NAME = artifacts only
         type: string
-        default: master
+        default: release
         required: true
       device:
-        description: TYFZA1 4GE board
+        description: Select both for release
         type: choice
         options: [both, asic, fpga]
       mode:
-        description: Full system / WFO packages / PE firmware
+        description: Select image for release
         type: choice
         options: [image, wfo, pe]
       revision:
-        description: Optional full source commit SHA
+        description: Optional source SHA for artifact-only jobs
         type: string
       clean:
-        description: Bypass all build caches
+        description: Bypass caches
         type: boolean
         default: false
       publish:
-        description: Publish a versioned Release as well as artifacts
+        description: Publish complete release batches only
         type: boolean
-        default: false
+        default: true
 permissions:
   contents: read
+  actions: read
 concurrency:
-  group: tyf-${{ inputs.source || github.event.schedule }}-${{ inputs.device || 'both' }}-${{ inputs.mode || 'image' }}
+  group: tyf-${{ inputs.source || 'release' }}-${{ inputs.device || 'both' }}-${{ inputs.mode || 'image' }}
   cancel-in-progress: false
 env:
   MODE: ${{ inputs.mode || 'image' }}
@@ -52,9 +52,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 6
     outputs:
-      plan: ${{ steps.resolve.outputs.plan }}
+      plans: ${{ steps.resolve.outputs.plans }}
       key: ${{ steps.resolve.outputs.key }}
-      sha: ${{ steps.resolve.outputs.sha }}
       matrix: ${{ steps.resolve.outputs.matrix }}
       skip: ${{ steps.resolve.outputs.skip }}
       tag: ${{ steps.resolve.outputs.tag }}
@@ -66,7 +65,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           DEVICE: ${{ inputs.device || 'both' }}
           REV: ${{ inputs.revision }}
-          SOURCE: ${{ inputs.source || (github.event.schedule == '45 19 * * 5' && 'personal' || 'master') }}
+          SOURCE: ${{ inputs.source || 'release' }}
         run: python3 ci/plan.py
   build:
     needs: plan
@@ -76,16 +75,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        device: ${{ fromJSON(needs.plan.outputs.matrix) }}
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
     env:
       DEVICE: ${{ matrix.device }}
-      PLAN: ${{ needs.plan.outputs.plan }}
+      CHANNEL: ${{ matrix.channel }}
+      TYF_STAMP: ${{ needs.plan.outputs.tag }}
+      PLAN: ${{ toJSON(fromJSON(needs.plan.outputs.plans)[matrix.channel]) }}
     steps:
       - uses: actions/checkout@v6
         with: {persist-credentials: false}
       - uses: actions/checkout@v6
         with:
-          ref: ${{ needs.plan.outputs.sha }}
+          ref: ${{ matrix.sha }}
           path: src
           persist-credentials: false
       - name: Prepare native dependencies
@@ -104,7 +105,7 @@ jobs:
         if: ${{ !inputs.clean && env.MODE != 'pe' }}
         with:
           path: src/dl
-          key: dl-v1-${{ needs.plan.outputs.sha }}-${{ hashFiles('src/feeds.conf') }}
+          key: dl-v1-${{ matrix.sha }}-${{ hashFiles('src/feeds.conf') }}
           restore-keys: dl-v1-
       - uses: actions/cache@v5
         if: ${{ !inputs.clean && env.MODE != 'pe' }}
@@ -114,61 +115,46 @@ jobs:
             src/staging_dir/host*
             src/staging_dir/toolchain-*
             src/build_dir/toolchain-*
-          key: tc24-${{ needs.plan.outputs.key }}-${{ matrix.device }}-${{ hashFiles('src/.config','src/toolchain/**/Makefile','src/tools/Makefile') }}-${{ needs.plan.outputs.sha }}
+          key: tc24-${{ needs.plan.outputs.key }}-${{ matrix.device }}-${{ hashFiles('src/.config','src/toolchain/**/Makefile','src/tools/Makefile') }}-${{ matrix.sha }}
       - name: Compile and verify
         shell: bash
         run: bash ci/build.sh compile 2>&1 | tee build.log
       - if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: logs-${{ matrix.device }}
+          name: logs-${{ matrix.channel }}-${{ matrix.device }}
           path: |
             config.log
             build.log
             out/*/full.config
             out/*/lock.json
+          overwrite: true
           retention-days: 10
       - uses: actions/upload-artifact@v6
         with:
-          name: result-${{ matrix.device }}
+          name: result-${{ matrix.channel }}-${{ matrix.device }}
           path: out/${{ matrix.device }}/
           if-no-files-found: error
-          retention-days: 21
+          overwrite: true
+          retention-days: 14
   release:
-    concurrency: tyf-release-${{ needs.plan.outputs.key }}
+    concurrency: tyf-official-release
     needs: [plan, build]
-    if: github.event_name == 'schedule' || inputs.publish
+    if: needs.plan.outputs.key == 'release' && (github.event_name == 'schedule' || inputs.publish)
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      actions: read
     steps:
       - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
+        with: {persist-credentials: false}
       - uses: actions/download-artifact@v7
         with:
           pattern: result-*
           path: artifacts
-      - name: Publish matched images and metadata
+      - name: Verify all four images, publish and advance both OTA channels
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.plan.outputs.tag }}
-          SOURCE_SHA: ${{ needs.plan.outputs.sha }}
-          CHANNEL: ${{ needs.plan.outputs.key }}
-        run: |
-          mkdir public
-          for dir in artifacts/result-*; do
-            (cd "$dir" && sha256sum -c SHA256SUMS)
-            cp "$dir"/*.itb public/ 2>/dev/null || [[ $MODE != image ]]
-            tar -czf "public/${dir##*/}.tar.gz" -C "$dir" .
-          done
-          (cd public && sha256sum * > SHA256SUMS)
-          opts=(--latest=false)
-          if [[ $CHANNEL != master && $CHANNEL != personal || $MODE != image ]]; then opts+=(--prerelease); fi
-          gh release create "$TAG" public/* -R "$GITHUB_REPOSITORY" --target "$SOURCE_SHA" --title "$TAG" "${opts[@]}" --notes "Source $SOURCE_SHA · CI $GITHUB_SHA · run $GITHUB_RUN_ID. Verify board and SHA256 before flashing."
-      - name: Advance personal update feed
-        if: needs.plan.outputs.key == 'personal' && env.MODE == 'image' && !inputs.revision
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.plan.outputs.tag }}
+          PLANS: ${{ needs.plan.outputs.plans }}
         run: python3 ci/index.py

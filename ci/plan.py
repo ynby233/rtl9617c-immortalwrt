@@ -1,9 +1,11 @@
+"""Resolve the matrix once, including all floating feed refs."""
 import base64
 import hashlib
 import json
 import os
 import re
 import subprocess
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 
@@ -11,82 +13,79 @@ def api(path):
     return json.loads(subprocess.check_output(['gh', 'api', 'repos/' + path]))
 
 
-def plan():
-    env = os.environ
-    lab = env['SOURCE']
-    dev = env['DEVICE']
+def plan(env):
+    src, dev, kind = env['SOURCE'], env['DEVICE'], env['MODE']
     repo = env['GITHUB_REPOSITORY']
-    if not re.fullmatch(r'(master|personal|experimental/[A-Za-z0-9_-]+|fix/[A-Za-z0-9_/-]+)', lab):
-        raise ValueError('Invalid source branch')
-    if dev not in ('asic', 'fpga', 'both') or env['MODE'] not in ('image', 'wfo', 'pe'):
+    revision = env.get('REV', '')
+    batch = src == 'release'
+    if not re.fullmatch(r'release|master|personal|(?:experimental|fix)/[A-Za-z0-9_-]+', src):
+        raise ValueError('Invalid source')
+    if dev not in ('asic','fpga','both') or kind not in ('image','wfo','pe'):
         raise ValueError('Invalid target')
-    commit = env.get('REV') or lab
-    if commit != lab and not re.fullmatch('[a-f0-9]{40}', commit):
-        raise ValueError('Specify a full SHA')
-    sha = api(f'{repo}/commits/{commit}')['sha']
-    tree = api(f'{repo}/contents/feeds.conf.default?ref={sha}')
-    raw = base64.b64decode(tree['content']).decode()
+    if batch and (dev != 'both' or kind != 'image' or revision):
+        raise ValueError('A release requires both boards, mode=image and no revision override')
+    if revision and not re.fullmatch('[a-f0-9]{40}', revision):
+        raise ValueError('Use a full revision hash')
+    run = api(f"{repo}/actions/runs/{env['GITHUB_RUN_ID']}")
+    created = datetime.fromisoformat(run['created_at'].replace('Z','+00:00')).astimezone(timezone(timedelta(hours=8)))
+    stamp = created.strftime('%Y%m%d-%H%M')
+    tag = stamp
+    targets = ['asic','fpga'] if dev == 'both' else [dev]
+    channels = ['master','personal'] if batch else [src]
+    refs = {k:api(f'{repo}/commits/{revision or k}')['sha'] for k in channels}
+    if batch and api(f"{repo}/compare/{refs['master']}...{refs['personal']}")['behind_by']:
+        raise ValueError('Sync personal with master first')
     lock = {}
+    raw = None
+    for sha in refs.values():
+        content = base64.b64decode(api(f'{repo}/contents/feeds.conf.default?ref={sha}')['content']).decode()
+        if raw is not None and raw != content:
+            raise ValueError('Source branches disagree on feeds')
+        raw = content
     for line in raw.splitlines():
         if not line.strip() or line.lstrip().startswith('#'):
             continue
-        method, name, spec = line.split()
-        match = re.fullmatch(r'(https://github.com/([\w.-]+/[\w.-]+)\.git)([;^])([\w.-]+)', spec)
-        if method != 'src-git' or not match:
-            raise ValueError('Review new feed format: ' + name)
-        url, project, op, ref = match.groups()
-        pin = ref if op == '^' else api(f'{project}/commits/{ref}')['sha']
-        if not re.fullmatch('[a-f0-9]{40}', pin):
-            raise ValueError('Invalid feed revision')
-        lock[name] = [url, pin]
-    key = lab.replace('/', '-')
-    file = Path('ci/pins') / (key + '.json')
-    if file.exists():
-        pins = json.loads(file.read_text())
-        if pins['source'] != sha:
-            raise ValueError('Frozen source has moved. Rebase explicitly and refresh pins.')
-        for name, pin in pins['feeds'].items():
-            lock[name][1] = pin
-    sub = api('crysister/rtl9617c-packages/contents/rtl9617c-wfo?ref=' + lock['rtl9617c'][1])
-    wfo = sub['sha']
-    if file.exists():
-        wfo = pins.get('wfo', wfo)
-    cfg = 'personal' if lab == 'personal' else 'upstream'
-    spec = dict(source=sha, feeds=lock, wfo=wfo, baseline_wfo=sub['sha'], config=cfg)
-    digest = hashlib.sha256(json.dumps(spec, sort_keys=True).encode())
-    for path in ['ci/common.config', 'ci/build.sh']:
-        digest.update(Path(path).read_bytes())
-    ident = digest.hexdigest()[:16]
-    kind = env['MODE']
-    tag = f'tyf-{key}-{dev}-{kind}-{ident}'
-    weekly = env['GITHUB_EVENT_NAME'] == 'schedule'
-    skip = False
-    if weekly:
-        tags = api(f'{repo}/git/matching-refs/tags/{tag}')
-        # A manual publication of the same content also satisfies a scheduled run.
-        # Require published artifacts, not just a tag left by an interrupted release.
-        for t in tags:
-            candidate = t['ref'].removeprefix('refs/tags/')
-            if not (candidate == tag or candidate.startswith(tag + '-')):
-                continue
-            try:
-                release = api(f'{repo}/releases/tags/{candidate}')
-            except subprocess.CalledProcessError:
-                continue
-            images = {a['name'] for a in release['assets'] if a['state'] == 'uploaded'}
-            if not release['draft'] and all(f'tyfza1-4ge-{b}-sysupgrade.itb' in images for b in ('asic', 'fpga')):
-                skip = True
-                break
-    if not weekly or not skip:
-        tag += '-' + env['GITHUB_RUN_ID'] + '-' + env['GITHUB_RUN_ATTEMPT']
-    targets = ['asic', 'fpga'] if dev == 'both' else [dev]
-    plan = dict(spec, branch=lab, tag=tag, ci=env['GITHUB_SHA'], fingerprint=ident)
-    with open(env['GITHUB_OUTPUT'], 'a') as stream:
-        for name, value in dict(plan=plan, matrix=targets, skip=skip, tag=tag, sha=sha, key=key).items():
-            text = value if isinstance(value, str) else json.dumps(value, separators=(',', ':'))
-            print(name + '=' + text, file=stream)
-    print(json.dumps(plan, indent=2))
+        method,name,spec=line.split()
+        match=re.fullmatch(r'(https://github.com/([\w.-]+/[\w.-]+)\.git)([;^])([\w.-]+)',spec)
+        if method!='src-git' or not match:
+            raise ValueError('Review new feed format: '+name)
+        url,project,op,ref=match.groups()
+        lock[name]=[url,ref if op=='^' else api(f'{project}/commits/{ref}')['sha']]
+    key=src.replace('/','-')
+    file=Path('ci/pins')/(key+'.json')
+    pins={}
+    if not batch and file.exists():
+        pins=json.loads(file.read_text())
+        if pins['source']!=refs[src]:
+            raise ValueError('Frozen experiment moved')
+        for name,pin in pins['feeds'].items():lock[name][1]=pin
+    sub=api('crysister/rtl9617c-packages/contents/rtl9617c-wfo?ref='+lock['rtl9617c'][1])['sha']
+    spec=dict(feeds=lock,wfo=pins.get('wfo',sub),baseline_wfo=sub)
+    if not all(re.fullmatch('[a-f0-9]{40}',s) for s in [*refs.values(),*[v[1] for v in lock.values()],sub,spec['wfo']]):
+        raise ValueError('Invalid lock')
+    digest=hashlib.sha256(json.dumps([refs,spec],sort_keys=True).encode())
+    for file in ['ci/common.config','ci/build.sh','ci/apply-wfo.sh']:
+        digest.update(Path(file).read_bytes())
+    ident=digest.hexdigest()
+    skip=False
+    if batch:
+        existing=api(f'{repo}/git/trees/updates')['tree']
+        if any(i['path']=='batch.json' for i in existing):
+            previous=json.loads(base64.b64decode(api(f'{repo}/contents/batch.json?ref=updates')['content']))
+            if previous['fingerprint']==ident and env['GITHUB_EVENT_NAME']=='schedule':
+                releases=api(f'{repo}/releases?per_page=30')
+                skip=any(r['tag_name']==previous['tag'] and not r['draft'] and not r['prerelease'] and len([a for a in r['assets'] if a['state']=='uploaded' and a['name'].endswith('.itb')])==4 for r in releases)
+    plans={}; matrix=[]
+    for branch,sha in refs.items():
+        channel='Personal' if branch=='personal' else 'Upstream' if branch=='master' else 'Experiment'
+        plans[channel]=dict(spec,source=sha,branch=branch,config=channel.lower(),tag=tag,ci=env['GITHUB_SHA'],fingerprint=ident)
+        for b in targets:matrix.append(dict(device=b,channel=channel,sha=sha))
+    return dict(plans=plans,matrix=matrix,tag=tag,skip=skip,key=key)
 
 
-if __name__ == '__main__':
-    plan()
+if __name__=='__main__':
+    result=plan(os.environ)
+    with open(os.environ['GITHUB_OUTPUT'],'a') as stream:
+        for k,v in result.items():
+            print(k+'='+(v if isinstance(v,str) else json.dumps(v,separators=(',',':'))),file=stream)
+    print(json.dumps(result,indent=2))
