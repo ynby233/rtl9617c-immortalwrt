@@ -18,7 +18,7 @@ def plan(env):
     repo = env['GITHUB_REPOSITORY']
     revision = env.get('REV', '')
     batch = src == 'release'
-    if not re.fullmatch(r'release|master|personal|(?:experimental|fix)/[A-Za-z0-9_-]+', src):
+    if not re.fullmatch(r'release|master|personal|(?:experimental|fix)/[A-Za-z0-9_-]+|wfo/experimental/[A-Za-z0-9_-]+', src):
         raise ValueError('Invalid source')
     if dev not in ('asic','fpga','both') or kind not in ('image','wfo','pe'):
         raise ValueError('Invalid target')
@@ -31,7 +31,8 @@ def plan(env):
     stamp = created.strftime('%Y%m%d-%H%M')
     tag = stamp
     targets = ['asic','fpga'] if dev == 'both' else [dev]
-    channels = ['master','personal'] if batch else [src]
+    wfo_only = src.startswith('wfo/')
+    channels = ['master','personal'] if batch else ['master' if wfo_only else src]
     refs = {k:api(f'{repo}/commits/{revision or k}')['sha'] for k in channels}
     if batch and api(f"{repo}/compare/{refs['master']}...{refs['personal']}")['behind_by']:
         raise ValueError('Sync personal with master first')
@@ -60,6 +61,9 @@ def plan(env):
             raise ValueError('Frozen experiment moved')
         for name,pin in pins['feeds'].items():lock[name][1]=pin
     sub=api('crysister/rtl9617c-packages/contents/rtl9617c-wfo?ref='+lock['rtl9617c'][1])['sha']
+    if wfo_only:
+        # A WFO fork experiment can use the mirrored firmware without a dummy source branch.
+        pins['wfo'] = api('ynby233/rtl9617c-wfo/git/ref/heads/' + src[4:])['object']['sha']
     spec=dict(feeds=lock,wfo=pins.get('wfo',sub),baseline_wfo=sub)
     if not all(re.fullmatch('[a-f0-9]{40}',s) for s in [*refs.values(),*[v[1] for v in lock.values()],sub,spec['wfo']]):
         raise ValueError('Invalid lock')
@@ -77,8 +81,8 @@ def plan(env):
                 skip=any(r['tag_name']==previous['tag'] and not r['draft'] and not r['prerelease'] and len([a for a in r['assets'] if a['state']=='uploaded' and a['name'].endswith('.itb')])==4 for r in releases)
     plans={}; matrix=[]
     for branch,sha in refs.items():
-        channel='Personal' if branch=='personal' else 'Upstream' if branch=='master' else 'Experiment'
-        plans[channel]=dict(spec,source=sha,branch=branch,config=channel.lower(),tag=tag,ci=env['GITHUB_SHA'],fingerprint=ident)
+        channel='Experiment' if wfo_only else 'Personal' if branch=='personal' else 'Upstream' if branch=='master' else 'Experiment'
+        plans[channel]=dict(spec,source=sha,branch=src if wfo_only else branch,config=channel.lower(),tag=tag,ci=env['GITHUB_SHA'],fingerprint=ident)
         for b in targets:matrix.append(dict(device=b,channel=channel,sha=sha))
     return dict(plans=plans,matrix=matrix,tag=tag,skip=skip,key=key)
 

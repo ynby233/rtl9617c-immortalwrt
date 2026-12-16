@@ -14,7 +14,7 @@ on:
   workflow_dispatch:
     inputs:
       source:
-        description: release = four-image batch. master, personal, experimental/NAME or fix/NAME = artifacts only
+        description: release = four-image batch. master, personal, experimental/NAME, fix/NAME or wfo/experimental/NAME = artifacts only
         type: string
         default: release
         required: true
@@ -68,6 +68,7 @@ jobs:
           SOURCE: ${{ inputs.source || 'release' }}
         run: python3 ci/plan.py
   build:
+    name: ${{ matrix.channel }} · ${{ matrix.device }}
     needs: plan
     if: needs.plan.outputs.skip != 'true'
     runs-on: ubuntu-24.04
