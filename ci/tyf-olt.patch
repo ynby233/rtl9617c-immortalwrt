@@ -32,24 +32,111 @@
      }
  
      fn write_reg(&mut self, addr: u32, val: u32) -> io::Result<()> {
-@@ -1624,7 +1639,19 @@
-                 Ok(())
+@@ -1414,8 +1429,11 @@
              }
-             FpgaGeneration::Umm1001mAsic => {
--                self.write_asic_tcont_dba(hw_slot, 0, 0, 0x003c, 0x003c)?;
-+                // Lab only. Keep the optical owner responsible for all writes.
-+                let trial = std::fs::read_to_string("/var/run/fttr-asic-lab/case").unwrap_or_default();
-+                let case = trial.trim();
-+                let mode = if case.starts_with("mode13") { 0x13 } else { 0x1b };
-+                if self.bus.read_reg(REG_OMCI_MODE)? != mode {
-+                    self.bus.write_reg(REG_OMCI_MODE, mode)?;
-+                }
-+                let (rf, ra, rm) = match case {
-+                    "fixed" | "mode13-fixed" => (60, 0, 60),
-+                    "floor" | "mode13-floor" => (0, 128, 128),
-+                    _ => (0, 60, 60),
-+                };
-+                self.write_asic_tcont_dba(hw_slot, 0, rf, ra, rm)?;
-                 self.write_asic_tcont_dba(hw_slot, 1, 0, 0x0000, 0x4bf0)
-             }
-             FpgaGeneration::CaneGen2 => {
+         }
+ 
+-        // Enable Mode 0x1b OMCI framer active bit after indirect SRAM clear.
+-        self.bus.write_reg(REG_OMCI_MODE, 0x1b)?;
++        // UMM1001M returns no upstream OMCI with the Gen2 DS format bit.
++        // Keep the baseline 64-byte 0x13 framing selected above on ASIC.
++        if !is_asic {
++            self.bus.write_reg(REG_OMCI_MODE, 0x1b)?;
++        }
+ 
+         // Flush clear-on-read counter banks.
+         for range in [
+@@ -2136,7 +2154,7 @@
+ 
+         olt.init_gpon_mac_and_omci(false).unwrap();
+         assert_eq!(olt.read_reg(REG_GPON_DBA_UNLOCK).unwrap(), 0);
+-        assert_eq!(olt.read_reg(REG_OMCI_MODE).unwrap(), 0x1b);
++        assert_eq!(olt.read_reg(REG_OMCI_MODE).unwrap(), 0x13);
+         assert_eq!(olt.read_reg(REG_GPON_INTR_CLR).unwrap(), 0x0000_0025);
+         assert_eq!(olt.read_reg(REG_LED_CTRL).unwrap(), LED_IDLE);
+         assert!(!olt.is_tx_enabled().unwrap());
+--- a/fttr/src/src/platform/tianyi_tyfza1/vport.rs
++++ b/fttr/src/src/platform/tianyi_tyfza1/vport.rs
+@@ -1,4 +1,4 @@
+-//! Per-ONU double-tagged 802.1Q VPORT subinterfaces over native `fttr0`.
++//! Per-ONU single- or double-tagged 802.1Q VPORT subinterfaces over native `fttr0`.
+ //!
+ //! Cane 2.5G FPGA bridges each ONU slot `s` (`0..=15`) using:
+ //! - Outer 802.1Q S-TAG = `256 + s` (`0x8100`, matching GEM-ID `256 + s`),
+@@ -87,9 +87,8 @@
+ fn expected_inner_binding(slot: u8, generation: FpgaGeneration) -> (String, u16) {
+     match generation {
+         FpgaGeneration::PangoGen1 => (NNI_IFACE.to_string(), pango_vid(slot)),
+-        FpgaGeneration::CaneGen2 | FpgaGeneration::Umm1001mAsic => {
+-            (outer_iface_name(slot), INNER_CTAG_VID)
+-        }
++        FpgaGeneration::Umm1001mAsic => (NNI_IFACE.to_string(), outer_vid(slot)),
++        FpgaGeneration::CaneGen2 => (outer_iface_name(slot), INNER_CTAG_VID),
+     }
+ }
+ 
+@@ -360,6 +359,7 @@
+ /// Ensures `fttr1..fttr16` exist over `fttr0` using the active FPGA generation's
+ /// 802.1Q VLAN layout, leaving `fttr1..fttr16` administratively DOWN until
+ /// `PortGate` verifies OMCI:
++/// - UMM1001M ASIC: single-tagged `fttr0` VID `256..=271`.
+ /// - Cane Gen2 (`0x24022300+`): double-tagged `fttr0.{256..271}` + C-TAG `43`.
+ /// - Pango P2GL Gen1 (`0x23xxxxxx`): single-tagged `fttr0` VID `319..=304`.
+ pub fn prepare_ports(stopping: &AtomicBool, generation: FpgaGeneration) -> io::Result<()> {
+@@ -378,10 +378,7 @@
+         let expected_vid_str = expected_vid.to_string();
+         let outer = outer_iface_name(entry.onu_id);
+ 
+-        if matches!(
+-            generation,
+-            FpgaGeneration::CaneGen2 | FpgaGeneration::Umm1001mAsic
+-        ) {
++        if generation == FpgaGeneration::CaneGen2 {
+             let svid_num = outer_vid(entry.onu_id);
+             let svid = svid_num.to_string();
+             let outer_sys = format!("/sys/class/net/{outer}");
+@@ -505,10 +502,7 @@
+             deleted.push(iface);
+         }
+     }
+-    if matches!(
+-        generation,
+-        FpgaGeneration::CaneGen2 | FpgaGeneration::Umm1001mAsic
+-    ) {
++    if generation == FpgaGeneration::CaneGen2 {
+         for entry in RESOURCES.allocations {
+             if entry.interface.is_none() {
+                 continue;
+@@ -533,6 +527,18 @@
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++
++    #[test]
++    fn vlan_layout_by_generation() {
++        for slot in 0..16 {
++            assert_eq!(expected_inner_binding(slot, FpgaGeneration::Umm1001mAsic),
++                       (NNI_IFACE.to_string(), 256 + u16::from(slot)));
++            assert_eq!(expected_inner_binding(slot, FpgaGeneration::PangoGen1),
++                       (NNI_IFACE.to_string(), 319 - u16::from(slot)));
++            assert_eq!(expected_inner_binding(slot, FpgaGeneration::CaneGen2),
++                       (outer_iface_name(slot), 43));
++        }
++    }
+ 
+     #[test]
+     fn outer_vlan_naming_matches_cane_gem_ids() {
+--- a/fttr/src/src/platform/tianyi_tyfza1/runtime.rs
++++ b/fttr/src/src/platform/tianyi_tyfza1/runtime.rs
+@@ -1271,9 +1271,8 @@
+     let res = resources.onu(id).ok();
+     let vlan_id = match super::fpga::active_generation() {
+         super::fpga::FpgaGeneration::PangoGen1 => Some(vport::pango_vid(id)),
+-        super::fpga::FpgaGeneration::CaneGen2 | super::fpga::FpgaGeneration::Umm1001mAsic => {
+-            Some(vport::INNER_CTAG_VID)
+-        }
++        super::fpga::FpgaGeneration::Umm1001mAsic => Some(vport::outer_vid(id)),
++        super::fpga::FpgaGeneration::CaneGen2 => Some(vport::INNER_CTAG_VID),
+     };
+     let port = sample
+         .and_then(|s| s.ports.get(&id))
