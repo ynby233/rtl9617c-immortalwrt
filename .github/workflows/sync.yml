@@ -2,6 +2,8 @@ name: Sync source branches
 on:
   schedule:
     - cron: '17 18 * * *'
+    # Retry before the weekly build when the daily sync was missed or failed.
+    - cron: '17 19 * * *'
   workflow_dispatch:
     inputs:
       preview:
@@ -9,6 +11,7 @@ on:
         type: boolean
         default: true
 permissions:
+  actions: read
   contents: write
 concurrency: tyfza1-sync
 jobs:
@@ -17,10 +20,23 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     steps:
+      - name: Check for a successful primary run
+        id: prior
+        if: github.event.schedule == '17 19 * * *'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          since=$(date -u -d '75 minutes ago' +%Y-%m-%dT%H:%M:%SZ)
+          if gh api "repos/$GITHUB_REPOSITORY/actions/workflows/sync.yml/runs?event=schedule&status=success&per_page=5" \
+              --jq '.workflow_runs[].created_at' | awk -v cutoff="$since" '$1 >= cutoff { ok=1 } END {exit !ok}'; then
+            echo 'skip=true' >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/checkout@v6
+        if: steps.prior.outputs.skip != 'true'
         with:
           persist-credentials: false
       - name: Fast-forward mirror and merge only clean updates
+        if: steps.prior.outputs.skip != 'true'
         run: python3 ci/sync.py
         env:
           GH_TOKEN: ${{ github.token }}

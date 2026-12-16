@@ -73,7 +73,16 @@ RUST
   grep -qx "CONFIG_TARGET_rtl9617c_generic_DEVICE_${board}=y" .config
   for p in kmod-rtl9617c-wfo wpad-mbedtls luci; do grep -qx "CONFIG_PACKAGE_${p}=y" .config; done
   if [[ $(jq -r .config <<<"$PLAN") == personal ]]; then
-    grep -qx 'CONFIG_PACKAGE_luci-app-tyf-update=y' .config
+    for p in luci-app-tyf-update luci-theme-argon openwrt-fttr kmod-tyfza1-cane-fpga; do
+      grep -qx "CONFIG_PACKAGE_${p}=y" .config
+    done
+    grep -qx 'CONFIG_FTTR_PLATFORM_TIANYI_TYFZA1=y' .config
+    if [[ $DEVICE == asic ]]; then
+      for patch in tyfza1/fttr/*.patch; do
+        [[ -s $patch ]]
+        git -C feeds/rtl9617c/openwrt-fttr apply --reverse --check "$PWD/$patch"
+      done
+    fi
   fi
   cp .config "$out/full.config"
   cp feeds.conf "$out/feeds.lock"
@@ -93,7 +102,9 @@ if [[ $MODE == image ]]; then
   cp "${upgrade[0]}" "$out/$name.itb"
   cp "${recovery[0]}" "$out/$name-Recovery.itb"
   if [[ $(jq -r .config <<<"$PLAN") == personal ]]; then
-    grep -q '^luci-app-tyf-update ' "$folder"/*.manifest
+    for p in luci-app-tyf-update luci-theme-argon openwrt-fttr kmod-tyfza1-cane-fpga kmod-rtl9617c-wfo iperf3 htop tcpdump-mini; do
+      grep -q "^$p " "$folder"/*.manifest
+    done
   fi
   cp "$folder"/*.manifest "$folder"/*.buildinfo "$out/"
   for f in "$folder"/profiles.json "$folder"/*.bom.cdx.json; do [[ ! -f $f ]] || cp "$f" "$out/"; done

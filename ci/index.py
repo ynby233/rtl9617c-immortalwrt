@@ -119,8 +119,13 @@ def publish():
     if status.exists():
         for line in status.read_text().splitlines():
             kind,name=line.split()
-            number=int(name.split('-')[0]);text='已由上游包含' if kind=='upstream' else '自用版追加'
-            notes.append(f'- {text} [WFO #{number}](https://github.com/crysister/rtl9617c-wfo/pull/{number}) · {name}')
+            text='已由上游包含' if kind=='upstream' else '自用版追加'
+            if '-umm1001m-' in name:
+                link='[FTTR #16](https://github.com/LazuliKao/openwrt-fttr/pull/16)（仅自用 ASIC）'
+            else:
+                number=int(name.split('-')[0])
+                link=f'[WFO #{number}](https://github.com/crysister/rtl9617c-wfo/pull/{number})'
+            notes.append(f'- {text} {link} · {name}')
     if previous.get('upstream') and previous['upstream']!=plans['Upstream']['source']:
         changes=api('compare/'+previous['upstream']+'...'+plans['Upstream']['source'])
         notes+=['','本期上游变更','']+['- '+c['commit']['message'].splitlines()[0] for c in changes['commits'][-12:]]
