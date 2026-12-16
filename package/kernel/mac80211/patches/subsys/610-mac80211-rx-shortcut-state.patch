@@ -1,6 +1,6 @@
 --- a/include/net/mac80211.h
 +++ b/include/net/mac80211.h
-@@ -7445,6 +7445,17 @@
+@@ -7445,6 +7445,17 @@ void ieee80211_remain_on_channel_expired
  void ieee80211_stop_rx_ba_session(struct ieee80211_vif *vif, u16 ba_rx_bitmap,
  				  const u8 *addr);
  
@@ -20,7 +20,7 @@
   * @pubsta: station struct
 --- a/net/mac80211/key.h
 +++ b/net/mac80211/key.h
-@@ -66,6 +66,8 @@
+@@ -66,6 +66,8 @@ struct ieee80211_key {
  
  	/* protected by key mutex */
  	unsigned int flags;
@@ -39,7 +39,7 @@
  #include <linux/u64_stats_sync.h>
  #include "key.h"
  
-@@ -440,6 +441,8 @@
+@@ -439,6 +440,8 @@ struct ieee80211_sta_rx_stats {
  	u8 chains;
  	s8 chain_signal_last[IEEE80211_MAX_CHAINS];
  	u32 last_rate;
@@ -48,7 +48,7 @@
  	struct u64_stats_sync syncp;
  	u64_stats_t bytes;
  	u64_stats_t msdu[IEEE80211_NUM_TIDS + 1];
-@@ -1254,4 +1257,42 @@
+@@ -1159,4 +1162,42 @@ static inline u32 sta_stats_encode_rate(struct ieee80211_rx_status *s)
  	return r;
  }
  
@@ -93,7 +93,7 @@
  #endif /* STA_INFO_H */
 --- a/net/mac80211/rx.c
 +++ b/net/mac80211/rx.c
-@@ -1935,7 +1935,8 @@
+@@ -1899,8 +1899,9 @@ ieee80211_rx_h_sta_process(struct ieee80211_rx_data *rx)
  		 * match the current local configuration when processed.
  		 */
  		link_sta->rx_stats.last_rx = jiffies;
@@ -104,7 +104,8 @@
 +			sta_stats_update_rx_rate(link_sta, &link_sta->rx_stats, status);
  	}
  
-@@ -4368,6 +4369,18 @@
+ 	link_sta->rx_stats.fragments++;
+@@ -4368,6 +4369,18 @@ static void ieee80211_rx_handlers(struct
  		CALL_RXH(ieee80211_rx_h_uapsd_and_pspoll);
  		CALL_RXH(ieee80211_rx_h_sta_process);
  		CALL_RXH(ieee80211_rx_h_decrypt);
@@ -123,11 +124,10 @@
  		CALL_RXH(ieee80211_rx_h_defragment);
  		CALL_RXH(ieee80211_rx_h_michael_mic_verify);
  		/* must be after MMIC verify so header is counted in MPDU mic */
-@@ -4601,5 +4614,100 @@
- 	rcu_read_unlock();
+@@ -4604,6 +4617,101 @@ release:
  }
  EXPORT_SYMBOL(ieee80211_mark_rx_ba_filtered_frames);
-+
+ 
 +bool ieee80211_rx_shortcut_snapshot(struct ieee80211_sta *pubsta,
 +				    struct ieee80211_key_conf *keyconf, u8 tid,
 +				    u16 *next_seq, u8 pn[6])
@@ -222,45 +222,16 @@
 +	spin_unlock_bh(&local->rx_path_lock);
 +}
 +EXPORT_SYMBOL_GPL(ieee80211_rx_shortcut_rate);
- 
++
  /* main receive path */
-@@ -5025,8 +5133,8 @@
- static struct ieee80211_sta_rx_stats *
- ieee80211_fast_rx_stats_update(struct ieee80211_fast_rx *fast_rx,
- 			       struct link_sta_info *link_sta,
- 			       struct ieee80211_rx_status *status,
--			       int orig_len)
-+			       int orig_len, bool update_rate)
- {
- 	struct ieee80211_sta_rx_stats *stats;
  
-@@ -5063,7 +5171,8 @@
+ static inline int ieee80211_bssid_match(const u8 *raddr, const u8 *addr)
+@@ -4961,7 +5069,7 @@ static void ieee80211_rx_8023(struct ieee80211_rx_data *rx,
  	/* end of statistics */
  
  	stats->last_rx = jiffies;
 -	stats->last_rate = sta_stats_encode_rate(status);
-+	if (update_rate)
-+		sta_stats_update_rx_rate(link_sta, stats, status);
++	sta_stats_update_rx_rate(link_sta, stats, status);
  
  	stats->fragments++;
  	stats->packets++;
-@@ -5097,7 +5206,8 @@
- 	}
- 
- 	stats = ieee80211_fast_rx_stats_update(fast_rx, link_sta, status,
--					       orig_len);
-+					       orig_len,
-+					       !is_multicast_ether_addr(da));
- 
- 	skb->dev = fast_rx->dev;
- 
-@@ -5251,7 +5361,8 @@
- 
- 	if (status->rx_flags & IEEE80211_RX_AMSDU) {
- 		ieee80211_fast_rx_stats_update(fast_rx, rx->link_sta, status,
--					       orig_len);
-+					       orig_len,
-+					       !is_multicast_ether_addr(ieee80211_get_DA(hdr)));
- 
- 		if (__ieee80211_rx_h_amsdu(rx, snap_offs - hdrlen) !=
- 		    RX_QUEUED)
