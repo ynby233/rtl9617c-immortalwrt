@@ -1,12 +1,14 @@
 {
-  "channel": "personal",
   "repo": "ynby233/rtl9617c-immortalwrt",
-  "tag": "tyf-personal-both-image-5c81646911206581-49647255808-1",
-  "board": "tianyi,tyfza1-4ge",
+  "channel": "personal",
   "device": "fpga",
-  "asset": 887408914,
-  "run": 49647255808,
-  "attempt": 1,
+  "board": "tianyi,tyfza1-4ge",
+  "tag": "tyf-personal-both-image-20261216-1414",
+  "release_tag": "20261216-1414",
+  "filename": "TYFZA1-4GE-20261216-1414-Personal-FPGA.itb",
+  "asset": 889191873,
+  "sha256": "98c6ce65e993181e4223461ad6b70e6373032ec29615cdc94e89a0cf30806e02",
   "size": 21758228,
-  "sha256": "4374f6c1a851058ff9fb49dff6dabdd16f11de29f8c31bae42a483032143dbc6"
+  "run": 49733088267,
+  "attempt": 1
 }
