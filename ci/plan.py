@@ -53,6 +53,13 @@ def plan(env):
         if method!='src-git' or not match:
             raise ValueError('Review new feed format: '+name)
         url,project,op,ref=match.groups()
+        # Use maintained component forks so scheduled component syncs feed the
+        # same reproducible lock as the firmware source.
+        fork = {'rtl9617c': 'ynby233/rtl9617c-packages',
+                'rtl9617c_toys': 'ynby233/rtl9617c-toys'}.get(name)
+        if fork:
+            project = fork
+            url = 'https://github.com/' + project + '.git'
         lock[name]=[url,ref if op=='^' else api(f'{project}/commits/{ref}')['sha']]
     key=src.replace('/','-')
     file=Path('ci/pins')/(key+'.json')
@@ -62,7 +69,7 @@ def plan(env):
         if pins['source']!=refs[src]:
             raise ValueError('Frozen experiment moved')
         for name,pin in pins['feeds'].items():lock[name][1]=pin
-    packages_repo='crysister/rtl9617c-packages'
+    packages_repo='ynby233/rtl9617c-packages'
     sub=api(packages_repo+'/contents/rtl9617c-wfo?ref='+lock['rtl9617c'][1])['sha']
     wfo_latest=api('crysister/rtl9617c-wfo/git/ref/heads/main')['object']['sha']
     fttr_latest=api('LazuliKao/openwrt-fttr/git/ref/heads/main')['object']['sha']
