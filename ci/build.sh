@@ -23,7 +23,7 @@ if [[ $1 == config ]]; then
   fttr=feeds/rtl9617c/openwrt-fttr
   fttr_want=$(jq -r .fttr <<<"$PLAN")
   if [[ -n "$fttr_want" ]] && git -C "$fttr" rev-parse --git-dir >/dev/null 2>&1; then
-    git -C "$fttr" fetch --depth 1 https://github.com/ynby233/openwrt-fttr.git "$fttr_want"
+    git -C "$fttr" fetch --depth 1 https://github.com/LazuliKao/openwrt-fttr.git "$fttr_want"
     git -C "$fttr" checkout --detach "$fttr_want"
   fi
   pe=feeds/rtl9617c/rtl9617c-wfo

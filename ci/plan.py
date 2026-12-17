@@ -62,10 +62,10 @@ def plan(env):
         if pins['source']!=refs[src]:
             raise ValueError('Frozen experiment moved')
         for name,pin in pins['feeds'].items():lock[name][1]=pin
-    packages_repo='ynby233/rtl9617c-packages'
+    packages_repo='crysister/rtl9617c-packages'
     sub=api(packages_repo+'/contents/rtl9617c-wfo?ref='+lock['rtl9617c'][1])['sha']
-    wfo_latest=api('ynby233/rtl9617c-wfo/git/ref/heads/main')['object']['sha']
-    fttr_latest=api('ynby233/openwrt-fttr/git/ref/heads/main')['object']['sha']
+    wfo_latest=api('crysister/rtl9617c-wfo/git/ref/heads/main')['object']['sha']
+    fttr_latest=api('LazuliKao/openwrt-fttr/git/ref/heads/main')['object']['sha']
     if wfo_only:
         # A WFO fork experiment can use the mirrored firmware without a dummy source branch.
         pins['wfo'] = api('ynby233/rtl9617c-wfo/git/ref/heads/' + src[4:])['object']['sha']
