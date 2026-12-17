@@ -73,7 +73,13 @@ RUST
     sed -i "s|@RUSTBIN@|$hostbin|g" "$rust"
     git -C feeds/packages diff -- lang/rust/Makefile > "$out/rust-host.patch"
   fi
-  ./scripts/feeds install -a
+  # Some current feeds contain optional metadata entries that make
+  # scripts/feeds return non-zero after creating all usable links. Keep the
+  # diagnostic, then let make defconfig and the required-package assertions
+  # decide whether this target is actually buildable.
+  if ! ./scripts/feeds install -a; then
+    echo 'feeds install reported optional package metadata failures; continuing to defconfig' >&2
+  fi
   cp "$root/ci/common.config" .config
   printf 'CONFIG_TARGET_rtl9617c_generic_DEVICE_%s=y\n' "$board" >> .config
   if [[ $(jq -r .config <<<"$PLAN") == personal ]]; then
