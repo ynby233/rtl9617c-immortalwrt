@@ -1,4 +1,4 @@
-name: TYFZA1 4GE firmware
+name: RTL9617C personal firmware
 run-name: ${{ inputs.source || 'release' }} · ${{ inputs.device || 'both' }} · ${{ inputs.mode || 'image' }}
 on:
   schedule:
@@ -19,9 +19,9 @@ on:
         default: release
         required: true
       device:
-        description: Select both for release
+        description: Select both for release or a single artifact target
         type: choice
-        options: [both, asic, fpga]
+        options: [both, asic, fpga, pt1570-h10-ct]
       mode:
         description: Select image for release
         type: choice

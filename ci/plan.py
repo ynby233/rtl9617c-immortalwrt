@@ -20,7 +20,7 @@ def plan(env):
     batch = src == 'release'
     if not re.fullmatch(r'release|master|personal|(?:experimental|fix)/[A-Za-z0-9_-]+|wfo/experimental/[A-Za-z0-9_-]+', src):
         raise ValueError('Invalid source')
-    if dev not in ('asic','fpga','both') or kind not in ('image','wfo','pe'):
+    if dev not in ('asic','fpga','pt1570-h10-ct','both') or kind not in ('image','wfo','pe'):
         raise ValueError('Invalid target')
     if batch and (dev != 'both' or kind != 'image' or revision):
         raise ValueError('A release requires both boards, mode=image and no revision override')
@@ -31,6 +31,8 @@ def plan(env):
     stamp = created.strftime('%Y%m%d-%H%M')
     tag = stamp
     targets = ['asic','fpga'] if dev == 'both' else [dev]
+    if dev == 'pt1570-h10-ct' and (batch or kind != 'image' or src not in ('master','personal')):
+        raise ValueError('PT1570 is artifact-only until first hardware validation')
     wfo_only = src.startswith('wfo/')
     channels = ['master','personal'] if batch else ['master' if wfo_only else src]
     refs = {k:api(f'{repo}/commits/{revision or k}')['sha'] for k in channels}
@@ -60,11 +62,14 @@ def plan(env):
         if pins['source']!=refs[src]:
             raise ValueError('Frozen experiment moved')
         for name,pin in pins['feeds'].items():lock[name][1]=pin
-    sub=api('crysister/rtl9617c-packages/contents/rtl9617c-wfo?ref='+lock['rtl9617c'][1])['sha']
+    packages_repo='ynby233/rtl9617c-packages'
+    sub=api(packages_repo+'/contents/rtl9617c-wfo?ref='+lock['rtl9617c'][1])['sha']
+    wfo_latest=api('ynby233/rtl9617c-wfo/git/ref/heads/main')['object']['sha']
+    fttr_latest=api('ynby233/openwrt-fttr/git/ref/heads/main')['object']['sha']
     if wfo_only:
         # A WFO fork experiment can use the mirrored firmware without a dummy source branch.
         pins['wfo'] = api('ynby233/rtl9617c-wfo/git/ref/heads/' + src[4:])['object']['sha']
-    spec=dict(feeds=lock,wfo=pins.get('wfo',sub),baseline_wfo=sub)
+    spec=dict(feeds=lock,wfo=pins.get('wfo',wfo_latest),baseline_wfo=sub,fttr=fttr_latest,packages=packages_repo)
     if not all(re.fullmatch('[a-f0-9]{40}',s) for s in [*refs.values(),*[v[1] for v in lock.values()],sub,spec['wfo']]):
         raise ValueError('Invalid lock')
     digest=hashlib.sha256(json.dumps([refs,spec],sort_keys=True).encode())

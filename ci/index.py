@@ -41,7 +41,7 @@ def filename(tag, channel, device):
 
 def prepare(folder, tag, plans):
     require(set(plans)==set(CHANNELS), 'Both channels required')
-    for key in ('feeds','baseline_wfo','wfo','fingerprint','ci'):
+    for key in ('feeds','baseline_wfo','wfo','fttr','packages','fingerprint','ci'):
         require(plans['Upstream'][key]==plans['Personal'][key], 'Mismatched '+key)
     require(plans['Upstream']['wfo']==plans['Upstream']['baseline_wfo'],'Unexpected WFO override')
     require(re.fullmatch('[0-9]{8}-[0-9]{4}', tag),'Bad release timestamp')

@@ -3,8 +3,12 @@ set -euo pipefail
 root=$GITHUB_WORKSPACE
 cd "$root/src"
 export TZ=UTC LC_ALL=C CCACHE_DIR="$PWD/.ccache" CCACHE_MAXSIZE=1G
-board=tianyi_tyfza1_4ge
-[[ $DEVICE == fpga ]] || board+=_asic
+case "$DEVICE" in
+  fpga) board=tianyi_tyfza1_4ge; family=tyfza1 ;;
+  asic) board=tianyi_tyfza1_4ge_asic; family=tyfza1 ;;
+  pt1570-h10-ct) board=youhua_pt1570_h10_ct_2p5g; family=pt1570 ;;
+  *) echo "unsupported device $DEVICE" >&2; exit 2 ;;
+esac
 out="$root/out/$DEVICE"
 mkdir -p "$out" "$CCACHE_DIR" dl
 if [[ $1 == config ]]; then
@@ -16,6 +20,12 @@ if [[ $1 == config ]]; then
   while read -r method name url; do
     [[ $(git -C "feeds/$name" rev-parse HEAD) == "${url##*^}" ]]
   done < feeds.conf
+  fttr=feeds/rtl9617c/openwrt-fttr
+  fttr_want=$(jq -r .fttr <<<"$PLAN")
+  if [[ -n "$fttr_want" ]] && git -C "$fttr" rev-parse --git-dir >/dev/null 2>&1; then
+    git -C "$fttr" fetch --depth 1 https://github.com/ynby233/openwrt-fttr.git "$fttr_want"
+    git -C "$fttr" checkout --detach "$fttr_want"
+  fi
   pe=feeds/rtl9617c/rtl9617c-wfo
   want=$(jq -r .wfo <<<"$PLAN")
   [[ $(git -C "$pe" rev-parse HEAD) == $(jq -r .baseline_wfo <<<"$PLAN") ]]
