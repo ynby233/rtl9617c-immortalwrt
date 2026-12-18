@@ -2046,6 +2046,10 @@ int rtl_ni_qm_start(struct rtl9617c_ni *ni)
 				ret = -EFAULT;
 				goto err_drain;
 			}
+			if (unlikely(!READ_ONCE(rtl_ni_ace_rx)))
+				dma_sync_single_for_device(ni->dev, dma,
+							   RTL_NI_QM_BUF_SIZE - RTL_NI_QM_TAILROOM,
+							   DMA_FROM_DEVICE);
 			dma32 = lower_32_bits(dma);
 			ret = rtl_ni_qm_slot_insert(rxq->rx_slots, dma32, page);
 			if (ret) {
@@ -2321,7 +2325,7 @@ int rtl_ni_qm_poll(struct rtl_ni_rxq *rxq, int budget)
 	struct rtl9617c_ni *ni = rxq->ni;
 	bool csum = rtl_ni_io_read(ni, RTL_FE_CAM_DATA_AUX) & RTL_FE_CAM_AUX_L4_CSUM;
 	bool zc_en = READ_ONCE(rtl_ni_rx_zerocopy);
-	bool ace = READ_ONCE(rtl_ni_ace_coherent);
+	bool ace = READ_ONCE(rtl_ni_ace_rx);
 	u32 status_shift = rxq->id * RTL_NI_QM_VOQS;
 	u32 status;
 	int voq, count = 0;

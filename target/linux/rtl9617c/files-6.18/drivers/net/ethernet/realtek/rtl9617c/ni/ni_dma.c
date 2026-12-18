@@ -182,10 +182,57 @@ module_param_cb(tx_multivp, &rtl_ni_offload_param_ops, &rtl_ni_tx_multivp, 0644)
 MODULE_PARM_DESC(tx_multivp,
 		 "Use 4 per-CPU DMA LSO virtual ports {8,1,2,3} for TX (default 1)");
 
-bool rtl_ni_ace_coherent = true;
-module_param_named(ace_coherent, rtl_ni_ace_coherent, bool, 0644);
+/*
+ * Taurus DSU ACE coherency split between L3QM RX and DMA_LSO TX:
+ * - L3QM RX (ace_rx, default 1) uses its dedicated AXIM2 master and is proven
+ *   bit-exact and deadlock-free alongside WFO PE0/PE1, saving ~14% RX softirq.
+ * - DMA_LSO TX (ace_tx, default 0) shares the DMA_LSO engine and AXI path with
+ *   WFO PE0 uplink VPs 9/10 (non-ACE Pattern 0); skipping DC CVAC on CPU VPs
+ *   (ACE Pattern 1) triggers a silent 4-core hard lockup (<1s on 5G upload),
+ *   even with tx_multivp=0 or minimal DMA_AXI_CONFIG outtrans. With 64 KiB TSO
+ *   amortization, explicit TX dma_sync_single_for_device() keeps full 2.5G
+ *   line rate safely.
+ */
+bool rtl_ni_ace_rx = true;
+module_param_named(ace_rx, rtl_ni_ace_rx, bool, 0644);
+MODULE_PARM_DESC(ace_rx,
+		 "Skip CPU cache sync on Taurus DSU ACE L3QM RX rings (default 1)");
+
+bool rtl_ni_ace_tx;
+module_param_named(ace_tx, rtl_ni_ace_tx, bool, 0644);
+MODULE_PARM_DESC(ace_tx,
+		 "Skip CPU cache sync on Taurus DSU ACE DMA_LSO TX rings (default 0; unsafe with WFO)");
+
+static int rtl_ni_ace_coherent_set(const char *val,
+				   const struct kernel_param *kp)
+{
+	bool en = false;
+	struct kernel_param tmp = { .arg = &en };
+	int ret = param_set_bool(val, &tmp);
+
+	if (!ret) {
+		WRITE_ONCE(rtl_ni_ace_rx, en);
+		WRITE_ONCE(rtl_ni_ace_tx, en);
+	}
+	return ret;
+}
+
+static int rtl_ni_ace_coherent_get(char *buffer,
+				   const struct kernel_param *kp)
+{
+	bool both = READ_ONCE(rtl_ni_ace_rx) && READ_ONCE(rtl_ni_ace_tx);
+	struct kernel_param tmp = { .arg = &both };
+
+	return param_get_bool(buffer, &tmp);
+}
+
+static const struct kernel_param_ops rtl_ni_ace_coherent_ops = {
+	.set = rtl_ni_ace_coherent_set,
+	.get = rtl_ni_ace_coherent_get,
+};
+module_param_cb(ace_coherent, &rtl_ni_ace_coherent_ops, NULL, 0644);
 MODULE_PARM_DESC(ace_coherent,
-		 "Rely on Taurus DSU ACE hardware coherency for CPU TX/RX rings (default 1)");
+		 "Legacy toggle setting both ace_rx and ace_tx (default ace_rx=1, ace_tx=0)");
 
 static int rtl_ni_tx_deepq_param_set(const char *val,
 				     const struct kernel_param *kp)
@@ -1484,7 +1531,7 @@ int rtl_ni_dma_ring_xmit(struct rtl_ni_dma *dma, struct rtl_ni_dma_ring *ring,
 	hdr.lso_para0 = lso_para0;
 	rtl_ni_tx_hdr_write(buf, &hdr, hdr_layout_oem);
 
-	if (unlikely(!READ_ONCE(rtl_ni_ace_coherent) || frame->oam))
+	if (likely(!READ_ONCE(rtl_ni_ace_tx)) || frame->oam)
 		dma_sync_single_for_device(dma->dev, buf_dma, total_len,
 					   DMA_TO_DEVICE);
 
