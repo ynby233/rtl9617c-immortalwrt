@@ -1,5 +1,6 @@
 #!/bin/bash
 set -euo pipefail
+trap 'echo "::error::build.sh failed at line $LINENO for $DEVICE ($1)"' ERR
 root=$GITHUB_WORKSPACE
 cd "$root/src"
 export TZ=UTC LC_ALL=C CCACHE_DIR="$PWD/.ccache" CCACHE_MAXSIZE=1G
@@ -11,6 +12,11 @@ case "$DEVICE" in
 esac
 out="$root/out/$DEVICE"
 mkdir -p "$out" "$CCACHE_DIR" dl
+required=(kmod-rtl9617c-wfo wpad-mbedtls luci)
+if [[ $CHANNEL == Personal ]]; then
+  required+=(luci-app-tyf-update luci-theme-argon iperf3 htop tcpdump-mini)
+  if [[ $family == tyfza1 ]]; then required+=(openwrt-fttr kmod-tyfza1-cane-fpga); fi
+fi
 if [[ $1 == config ]]; then
   [[ $(git rev-parse HEAD) == $(jq -r .source <<<"$PLAN") ]]
   echo "$PLAN" | jq . > "$out/lock.json"
@@ -20,26 +26,23 @@ if [[ $1 == config ]]; then
   while read -r method name url; do
     [[ $(git -C "feeds/$name" rev-parse HEAD) == "${url##*^}" ]]
   done < feeds.conf
-  fttr=feeds/rtl9617c/openwrt-fttr
-  fttr_want=$(jq -r .fttr <<<"$PLAN")
-  if [[ -n "$fttr_want" ]] && git -C "$fttr" rev-parse --git-dir >/dev/null 2>&1; then
-    git -C "$fttr" fetch --depth 1 https://github.com/LazuliKao/openwrt-fttr.git "$fttr_want"
-    git -C "$fttr" checkout --detach "$fttr_want"
-  fi
+  while IFS=$'\t' read -r path url baseline want; do
+    module="feeds/rtl9617c/$path"
+    [[ -e "$module/.git" && $(git -C "$module" rev-parse HEAD) == "$baseline" ]]
+    if [[ $baseline != "$want" ]]; then
+      git -C "$module" fetch --depth=1 --no-tags "$url" "$want"
+      git -C "$module" checkout --detach "$want"
+    fi
+    [[ $(git -C "$module" rev-parse HEAD) == "$want" ]]
+    echo "Locked $path at $want"
+  done < <(jq -r '.components|to_entries[]|[.key,.value.url,.value.baseline,.value.sha]|@tsv' <<<"$PLAN")
   pe=feeds/rtl9617c/rtl9617c-wfo
-  want=$(jq -r .wfo <<<"$PLAN")
-  [[ $(git -C "$pe" rev-parse HEAD) == $(jq -r .baseline_wfo <<<"$PLAN") ]]
-  if [[ $(git -C "$pe" rev-parse HEAD) != "$want" ]]; then
-    git -C "$pe" fetch --depth 1 https://github.com/ynby233/rtl9617c-wfo.git "$want"
-    git -C "$pe" checkout --detach "$want"
-    git -C "$pe" diff "$(jq -r .baseline_wfo <<<"$PLAN")" HEAD > "$out/wfo.patch"
-    ./scripts/feeds update -i rtl9617c
-  fi
-  [[ $(git -C "$pe" rev-parse HEAD) == "$want" ]]
   if [[ $CHANNEL == Personal ]]; then
     bash "$root/ci/apply-wfo.sh" "$pe" "$out"
   fi
   git -C feeds/rtl9617c submodule status --recursive > "$out/submodules.txt"
+  [[ $(wc -l < "$out/submodules.txt") -ge $(jq '.components|length' <<<"$PLAN") ]]
+  ./scripts/feeds update -i rtl9617c
   # The pinned Rust CI LLVM object was retired. Supply its exact rustup
   # compiler and musl target instead, leaving package Cargo.lock files intact.
   rust=feeds/packages/lang/rust/Makefile
@@ -73,34 +76,36 @@ RUST
     sed -i "s|@RUSTBIN@|$hostbin|g" "$rust"
     git -C feeds/packages diff -- lang/rust/Makefile > "$out/rust-host.patch"
   fi
-  # Some current feeds contain optional metadata entries that make
-  # scripts/feeds return non-zero after creating all usable links. Keep the
-  # diagnostic, then let make defconfig and the required-package assertions
-  # decide whether this target is actually buildable.
-  if ! ./scripts/feeds install -a; then
-    echo 'feeds install reported optional package metadata failures; continuing to defconfig' >&2
-  fi
+  ./scripts/feeds install -a
   cp "$root/ci/common.config" .config
+  if [[ $family == pt1570 ]]; then
+    sed -i '/^CONFIG_PACKAGE_luci-app-fttr=/d' .config
+    printf '# CONFIG_PACKAGE_%s is not set\n' luci-app-fttr openwrt-fttr kmod-tyfza1-cane-fpga >> .config
+  fi
   printf 'CONFIG_TARGET_rtl9617c_generic_DEVICE_%s=y\n' "$board" >> .config
   if [[ $(jq -r .config <<<"$PLAN") == personal ]]; then
     bash tyfza1/install.sh "$DEVICE" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
   fi
   make defconfig
+  cp .config "$out/full.config"
   grep -qx "CONFIG_TARGET_rtl9617c_generic_DEVICE_${board}=y" .config
-  for p in kmod-rtl9617c-wfo wpad-mbedtls luci; do grep -qx "CONFIG_PACKAGE_${p}=y" .config; done
-  if [[ $(jq -r .config <<<"$PLAN") == personal ]]; then
-    for p in luci-app-tyf-update luci-theme-argon openwrt-fttr kmod-tyfza1-cane-fpga; do
-      grep -qx "CONFIG_PACKAGE_${p}=y" .config
-    done
+  if [[ $family == pt1570 ]]; then
+    if grep -Eq '^CONFIG_PACKAGE_(luci-app-fttr|openwrt-fttr|kmod-tyfza1-cane-fpga)=y' .config; then
+      echo '::error::Unexpected TYFZA1 FTTR on Youhua'; exit 1
+    fi
+  elif [[ $CHANNEL == Personal ]]; then
     grep -qx 'CONFIG_FTTR_PLATFORM_TIANYI_TYFZA1=y' .config
     if [[ $DEVICE == asic ]]; then
-      for patch in tyfza1/fttr/*.patch; do
-        [[ -s $patch ]]
-        git -C feeds/rtl9617c/openwrt-fttr apply --reverse --check "$PWD/$patch"
+      grep -Eq '^(personal|upstream) .*umm1001m-' "$out/patches/status.txt"
+      for patch in "$out"/patches/*umm1001m-*.patch; do
+        [[ -f $patch ]] || continue
+        git -C feeds/rtl9617c/openwrt-fttr apply --reverse --check "$patch"
       done
     fi
   fi
-  cp .config "$out/full.config"
+  for p in "${required[@]}"; do
+    grep -qx "CONFIG_PACKAGE_${p}=y" .config || { echo "::error::Missing config for $p"; exit 1; }
+  done
   cp feeds.conf "$out/feeds.lock"
   ./scripts/diffconfig.sh > "$out/seed.config"
   exit 0
@@ -115,13 +120,12 @@ if [[ $MODE == image ]]; then
   recovery=("$folder"/*-"$board"-initramfs-recovery.itb)
   [[ ${#upgrade[@]} == 1 && ${#recovery[@]} == 1 ]] || { ls -l "$folder"; exit 1; }
   name="TYFZA1-4GE-$TYF_STAMP-$CHANNEL-${DEVICE^^}"
+  if [[ $family == pt1570 ]]; then name="PT1570-H10-CT-2.5G-$TYF_STAMP-$CHANNEL"; fi
   cp "${upgrade[0]}" "$out/$name.itb"
   cp "${recovery[0]}" "$out/$name-Recovery.itb"
-  if [[ $(jq -r .config <<<"$PLAN") == personal ]]; then
-    for p in luci-app-tyf-update luci-theme-argon openwrt-fttr kmod-tyfza1-cane-fpga kmod-rtl9617c-wfo iperf3 htop tcpdump-mini; do
-      grep -q "^$p " "$folder"/*.manifest
-    done
-  fi
+  for p in "${required[@]}"; do
+    grep -q "^$p " "$folder"/*.manifest || { echo "::error::Missing package $p"; exit 1; }
+  done
   cp "$folder"/*.manifest "$folder"/*.buildinfo "$out/"
   for f in "$folder"/profiles.json "$folder"/*.bom.cdx.json; do [[ ! -f $f ]] || cp "$f" "$out/"; done
 else

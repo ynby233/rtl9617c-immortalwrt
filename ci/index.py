@@ -1,4 +1,4 @@
-"""Publish exactly one complete batch. Advance the two update files in one commit."""
+"""Publish exactly one complete batch. Advance all update files in one commit."""
 import base64
 import hashlib
 import json
@@ -9,7 +9,7 @@ from datetime import datetime
 from pathlib import Path
 from zipfile import ZipFile, ZIP_DEFLATED
 
-BOARDS = ('asic', 'fpga')
+BOARDS = ('asic', 'fpga', 'pt1570-h10-ct')
 CHANNELS = {'Upstream': 'master', 'Personal': 'personal'}
 REPO = os.getenv('GITHUB_REPOSITORY', '')
 
@@ -32,21 +32,26 @@ def sha(p):
 
 
 def board_name(device):
+    if device == 'pt1570-h10-ct':
+        return 'youhua,pt1570-h10-ct-2p5g'
     return 'tianyi,tyfza1-4ge' + ('-asic' if device == 'asic' else '')
 
 
 def filename(tag, channel, device):
+    if device == 'pt1570-h10-ct':
+        return f'PT1570-H10-CT-2.5G-{tag}-{channel}.itb'
     return f'TYFZA1-4GE-{tag}-{channel}-{device.upper()}.itb'
 
 
 def prepare(folder, tag, plans):
     require(set(plans)==set(CHANNELS), 'Both channels required')
-    for key in ('feeds','baseline_wfo','wfo','fttr','packages','fingerprint','ci'):
+    for key in ('feeds','components','fttr_fix','baseline_wfo','wfo','fttr','packages','fingerprint','ci'):
         require(plans['Upstream'][key]==plans['Personal'][key], 'Mismatched '+key)
-    require(plans['Upstream']['wfo']==plans['Upstream']['baseline_wfo'],'Unexpected WFO override')
+    for key,path in [('wfo','rtl9617c-wfo'),('fttr','openwrt-fttr')]:
+        require(plans['Upstream'][key]==plans['Upstream']['components'][path]['sha'],'Wrong '+key+' revision')
     require(re.fullmatch('[0-9]{8}-[0-9]{4}', tag),'Bad release timestamp')
     folder.mkdir(exist_ok=True)
-    prefix='TYFZA1-4GE-'+tag
+    prefix='RTL9617C-'+tag
     with ZipFile(folder/(prefix+'-Recovery.zip'),'w',ZIP_DEFLATED) as recovery, ZipFile(folder/(prefix+'-Buildinfo.zip'),'w',ZIP_DEFLATED) as info:
         for channel,branch in CHANNELS.items():
             for device in BOARDS:
@@ -71,7 +76,7 @@ def prepare(folder, tag, plans):
                     if p.is_file() and p.suffix!='.itb':
                         info.write(p,f'{channel}/{device}/'+p.relative_to(src).as_posix())
     assets=sorted(folder.glob('*.itb'))+sorted(folder.glob('*.zip'))
-    require(len(assets)==6,'Unexpected asset set')
+    require(len(assets)==8,'Unexpected asset set')
     (folder/'SHA256SUMS').write_text(''.join(f'{sha(p)}  {p.name}\n' for p in assets))
     return assets+[folder/'SHA256SUMS']
 
@@ -84,7 +89,7 @@ def entry(tag, device, assets, path, run, attempt):
     # The old client validates tag and downloads via asset. New clients use
     # release_tag + filename and can fall back to the actual download URL.
     return dict(repo=REPO,channel='personal',device=device,board=board_name(device),
-                tag='tyf-personal-both-image-'+tag,release_tag=tag,filename=name,
+                tag=tag if device=='pt1570-h10-ct' else 'tyf-personal-both-image-'+tag,release_tag=tag,filename=name,
                 asset=item['id'],sha256=sha(f),size=item['size'],run=run,attempt=attempt)
 
 
@@ -96,7 +101,7 @@ def publish():
     run=int(os.environ['GITHUB_RUN_ID'])
     attempt=int(os.environ['GITHUB_RUN_ATTEMPT'])
     stamp=datetime.strptime(tag,'%Y%m%d-%H%M')
-    title='TYFZA1 4GE · '+stamp.strftime('%Y-%m-%d')
+    title='TYFZA1 4GE + PT1570-H10-CT 2.5G · '+stamp.strftime('%Y-%m-%d')
     parent=api('git/ref/heads/updates')['object']['sha']
     tree=api('git/commits/'+parent)['tree']['sha']
     entries={x['path'] for x in api('git/trees/'+tree)['tree']}
@@ -110,7 +115,7 @@ def publish():
         if d+'.json' in entries:
             require(read(d+'.json')['run']<run,'Refusing OTA rollback')
     assets_url=f'https://github.com/{REPO}/releases/download/{tag}/'
-    notes=['四份升级镜像使用同一批依赖。请先核对板型并备份配置。','','| 版本 | ASIC | FPGA |','|---|---|---|']
+    notes=['六份升级镜像使用同一批依赖。请先核对板型并备份配置。友华仅限电信 CT 2.5G 版，尚未实机验证。','','| 版本 | TYFZA1 ASIC | TYFZA1 FPGA | PT1570-H10-CT |','|---|---|---|---|']
     for channel in CHANNELS:
         links=[f'[下载]({assets_url}{filename(tag,channel,d)})' for d in BOARDS]
         notes.append('| '+' | '.join(['上游原版' if channel=='Upstream' else '个人自用版']+links)+' |')
@@ -161,7 +166,7 @@ def publish():
     api('git/refs/heads/updates',dict(sha=commit['sha'],force=False),'PATCH')
     print(release['html_url'])
     # Only prune batches from this workflow; leave manual and foreign tags alone.
-    regular=[r for r in api('releases?per_page=60') if re.fullmatch('[0-9]{8}-[0-9]{4}',r['tag_name']) and not r['draft'] and not r['prerelease'] and r['name'].startswith('TYFZA1 4GE · ') and f'github.com/{REPO}/actions/runs/' in r['body']]
+    regular=[r for r in api('releases?per_page=60') if re.fullmatch('[0-9]{8}-[0-9]{4}',r['tag_name']) and not r['draft'] and not r['prerelease'] and r['name'].startswith(('TYFZA1 4GE · ','TYFZA1 4GE + PT1570-H10-CT 2.5G · ')) and f'github.com/{REPO}/actions/runs/' in r['body']]
     for r in sorted(regular,key=lambda i:i['tag_name'],reverse=True)[12:]:
         subprocess.run(['gh','release','delete',r['tag_name'],'-R',REPO,'--cleanup-tag','--yes'],check=True)
 

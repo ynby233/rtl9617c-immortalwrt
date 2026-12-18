@@ -14,12 +14,12 @@ on:
   workflow_dispatch:
     inputs:
       source:
-        description: release = four-image batch. master, personal, experimental/NAME, fix/NAME or wfo/experimental/NAME = artifacts only
+        description: release = six-image batch. master, personal, experimental/NAME, fix/NAME or wfo/experimental/NAME = artifacts only
         type: string
         default: release
         required: true
       device:
-        description: Select both for release or a single artifact target
+        description: Select both for the two TYFZA1 boards or the complete release or a single artifact target
         type: choice
         options: [both, asic, fpga, pt1570-h10-ct]
       mode:
@@ -50,7 +50,11 @@ jobs:
   plan:
     if: github.repository == 'ynby233/rtl9617c-immortalwrt' && github.ref == 'refs/heads/ci'
     runs-on: ubuntu-24.04
-    timeout-minutes: 6
+    permissions:
+      contents: write
+      actions: read
+    concurrency: tyfza1-sync
+    timeout-minutes: 12
     outputs:
       plans: ${{ steps.resolve.outputs.plans }}
       key: ${{ steps.resolve.outputs.key }}
@@ -60,6 +64,12 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with: {persist-credentials: false}
+      - name: Refresh firmware branches at build start
+        if: github.event_name == 'schedule' || inputs.source == 'release' || (inputs.source == 'personal' && !inputs.revision)
+        run: python3 ci/sync.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_SYNC: 'true'
       - id: resolve
         env:
           GH_TOKEN: ${{ github.token }}
@@ -87,6 +97,7 @@ jobs:
         with: {persist-credentials: false}
       - uses: actions/checkout@v6
         with:
+          repository: ${{ matrix.channel == 'Upstream' && !inputs.revision && 'crysister/rtl9617c-immortalwrt' || github.repository }}
           ref: ${{ matrix.sha }}
           path: src
           persist-credentials: false
@@ -153,7 +164,7 @@ jobs:
         with:
           pattern: result-*
           path: artifacts
-      - name: Verify all four images, publish and advance both OTA channels
+      - name: Verify six images and advance all three update feeds
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.plan.outputs.tag }}

@@ -22,19 +22,26 @@ up = api('repos/crysister/rtl9617c-immortalwrt/commits/master')['sha']
 root = 'repos/' + repo
 old = api(root + '/git/ref/heads/master')['object']['sha']
 if old != up:
-    status = api(root + '/compare/master...crysister:' + up)['status']
-    if status != 'ahead':
-        raise SystemExit('Mirror diverged. No rewrite performed.')
+    delta = api(root + '/compare/' + up + '...' + old)
+    if delta['files']:
+        # Allow the historical feed switch and revert only if they cancel exactly.
+        base = delta['merge_base_commit']['commit']['tree']['sha']
+        if api(root + '/git/commits/' + old)['tree']['sha'] != base:
+            raise SystemExit('Unexpected mirror changes, refusing to merge')
+    if not preview and delta['behind_by']:
+        api(root + '/merges', '-X', 'POST', '-f', 'base=master', '-f', 'head=' + up)
     if not preview:
-        api(root + '/merge-upstream', '-X', 'POST', '-f', 'branch=master')
-        up = api(root + '/git/ref/heads/master')['object']['sha']
+        mirror = api(root + '/git/ref/heads/master')['object']['sha']
+        if api(root + '/git/commits/' + mirror)['tree']['sha'] != api(root + '/git/commits/' + up)['tree']['sha']:
+            raise SystemExit('Mirror content differs from upstream')
+        up = mirror
 report(f'master `{old[:10]}` → `{up[:10]}`' + (' (preview)' if preview else ''))
 frozen = set(Path('ci/frozen').read_text().splitlines())
 errors = []
 for page in api(root + '/branches?per_page=100', '--paginate', '--slurp'):
     for branch in page:
         name, head = branch['name'], branch['commit']['sha']
-        if name != 'personal' and not name.startswith('experimental/'):
+        if name != 'personal' and (os.getenv('BUILD_SYNC') == 'true' or not name.startswith('experimental/')):
             continue
         if name in frozen:
             report(f'`{name}` frozen at `{head[:10]}`')
