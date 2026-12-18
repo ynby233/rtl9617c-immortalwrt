@@ -9,7 +9,7 @@ cd "$state"
 read -r device installed current_attempt < /rom/etc/tyf-build
 board=$(cat /tmp/sysinfo/board_name)
 case "$board:$device" in
- tianyi,tyfza1-4ge:fpga|tianyi,tyfza1-4ge-asic:asic) ;;
+ tianyi,tyfza1-4ge:fpga|tianyi,tyfza1-4ge-asic:asic|youhua,pt1570-h10-ct-2p5g:pt1570-h10-ct) ;;
  *) echo 'Board does not match installed image' >&2; exit 1;;
 esac
 repo=$(uci -q get tyfupdate.main.repo)
@@ -27,8 +27,11 @@ valid() {
  if printf '%s\n' "$tag" | grep -Eq '^[0-9]{8}-[0-9]{4}$'; then
   upper=$(printf '%s' "$device" | tr 'a-z' 'A-Z')
   name=$(field "$1" filename)
-  [ "$name" = "TYFZA1-4GE-$tag-Personal-$upper.itb" ] || return 1
+  expected="TYFZA1-4GE-$tag-Personal-$upper.itb"
+  if [ "$device" = pt1570-h10-ct ]; then expected="PT1570-H10-CT-2.5G-$tag-Personal.itb"; fi
+  [ "$name" = "$expected" ] || return 1
  elif printf '%s\n' "$tag" | grep -Eq "^tyf-personal-(both|$device)-image-[0-9a-f-]+$"; then
+  [ "$device" != pt1570-h10-ct ] || return 1
   stamp=legacy
  else return 1; fi
  for v in "$run" "$attempt" "$size"; do case "$v" in ''|*[!0-9]*) return 1;; esac; done

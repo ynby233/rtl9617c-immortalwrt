@@ -5,7 +5,20 @@ feed=feeds/rtl9617c/openwrt-fttr
 out=$2
 mkdir -p "$out/patches"
 [[ -f $feed/fttr/Makefile && -f $feed/tyfza1-cane-fpga/Makefile ]]
-for patch in "$PWD"/tyfza1/fttr/*.patch; do
+if [[ -n ${PLAN:-} ]] && jq -e '.fttr_fix.merged == true' <<<"$PLAN" >/dev/null; then
+  echo 'upstream 016-umm1001m-fttr.patch' | tee -a "$out/patches/status.txt"
+  exit 0
+fi
+patchdir="$PWD/tyfza1/fttr"
+if [[ -n ${PLAN:-} ]] && jq -e '.fttr_fix.base' <<<"$PLAN" >/dev/null; then
+  base=$(jq -er .fttr_fix.base <<<"$PLAN")
+  head=$(jq -er .fttr_fix.head <<<"$PLAN")
+  [[ $base =~ ^[0-9a-f]{40}$ && $head =~ ^[0-9a-f]{40}$ ]]
+  git -C "$feed" fetch --no-tags --depth=1 origin "$base" "$head"
+  patchdir=$(mktemp -d)
+  git -C "$feed" diff --binary "$base" "$head" > "$patchdir/016-umm1001m-fttr.patch"
+fi
+for patch in "$patchdir"/*.patch; do
   name=$(basename "$patch")
   [[ -s $patch ]] || { echo '::error::Missing personal FTTR patches'; exit 1; }
   if git -C "$feed" apply --reverse --check "$patch" 2>/dev/null; then

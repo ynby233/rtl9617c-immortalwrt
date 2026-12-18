@@ -33,7 +33,7 @@ replace("'click': ui.createHandlerFn(this, 'handleSysupgradeConfirm', btn, opts)
 replace("btn.firstChild.data = _('Flash image...');", "btn.firstChild.data = download ? '检查自用版更新' : _('Flash image...');")
 anchor = "o.onclick = L.bind(this.handleSysupgrade, this, storage_size, has_rootfs_data);"
 replace(anchor, anchor + """
-            o = ss.option(form.Button, 'tyfcheck', 'TYFZA1 4GE 自用版');
+            o = ss.option(form.Button, 'tyfcheck', 'RTL9617C 自用版');
             o.inputstyle = 'action';
             o.inputtitle = '检查自用版更新';
             o.description = '只接收已发布的自用镜像。下载前和写入前均需确认。';

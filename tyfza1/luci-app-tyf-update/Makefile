@@ -10,7 +10,7 @@ define Package/luci-app-tyf-update
   SECTION:=luci
   CATEGORY:=LuCI
   SUBMENU:=3. Applications
-  TITLE:=TYFZA1 personal release updates for LuCI
+  TITLE:=Personal release updates for RTL9617C devices
   DEPENDS:=+luci-mod-system +curl +ca-bundle +jsonfilter +rpcd-mod-file
   PKGARCH:=all
 endef
