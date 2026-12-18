@@ -1,0 +1,47 @@
+name: Verify firmware artifacts
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        type: string
+        description: Completed six-image build ID (empty to lint only)
+        required: false
+permissions:
+  actions: read
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'ynby233/rtl9617c-immortalwrt' && github.ref == 'refs/heads/ci'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      BUILD_ID: ${{ inputs.run_id }}
+    steps:
+      - uses: actions/checkout@v6
+        with: {persist-credentials: false}
+      - name: Validate workflows and scripts
+        run: |
+          curl --retry 3 -fsSL https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz -o lint.tar.gz
+          echo '8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  lint.tar.gz' | sha256sum -c -
+          tar -xzf lint.tar.gz actionlint
+          ./actionlint -shellcheck= -pyflakes=
+          python3 -m compileall -q ci
+          for script in ci/*.sh; do bash -n "$script"; done
+      - name: Check source run
+        if: inputs.run_id != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ $BUILD_ID =~ ^[0-9]+$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_ID" > run.json
+          jq -e '.head_branch=="ci" and .path==".github/workflows/build.yml" and .conclusion=="success"' run.json
+      - uses: actions/download-artifact@v7
+        if: inputs.run_id != ''
+        with:
+          pattern: result-*
+          path: artifacts
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.run_id }}
+      - name: Rehearse packaging and validate update manifests without publishing
+        if: inputs.run_id != ''
+        run: python3 ci/verify.py
