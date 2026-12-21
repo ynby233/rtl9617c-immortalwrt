@@ -24,7 +24,8 @@ old = api(root + '/git/ref/heads/master')['object']['sha']
 
 def source_tree(sha):
     # The fork owns its automation. Never import upstream push/release workflows.
-    tree = api(root + '/git/trees/' + sha)
+    tree_id = api(root + '/git/commits/' + sha)['tree']['sha']
+    tree = api(root + '/git/trees/' + tree_id)
     gh = next((e for e in tree['tree'] if e['path'] == '.github'), None)
     if not gh:
         return tree['sha']
@@ -32,8 +33,12 @@ def source_tree(sha):
     workflows = next((e for e in entries if e['path'] == 'workflows'), None)
     if not workflows:
         return tree['sha']
-    return create('trees', {'base_tree': tree['sha'], 'tree': [
-        {'path': '.github/workflows', 'mode': '040000', 'type': 'tree', 'sha': None}
+    github_tree = create('trees', {'tree': [
+        {k: e[k] for k in ('path', 'mode', 'type', 'sha')}
+        for e in entries if e['path'] != 'workflows'
+    ]})['sha']
+    return create('trees', {'base_tree': tree_id, 'tree': [
+        {'path': '.github', 'mode': '040000', 'type': 'tree', 'sha': github_tree}
     ]})['sha']
 
 
