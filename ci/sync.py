@@ -21,19 +21,42 @@ def report(msg):
 up = api('repos/crysister/rtl9617c-immortalwrt/commits/master')['sha']
 root = 'repos/' + repo
 old = api(root + '/git/ref/heads/master')['object']['sha']
+
+def source_tree(sha):
+    # The fork owns its automation. Never import upstream push/release workflows.
+    tree = api(root + '/git/trees/' + sha)
+    gh = next((e for e in tree['tree'] if e['path'] == '.github'), None)
+    if not gh:
+        return tree['sha']
+    entries = api(root + '/git/trees/' + gh['sha'])['tree']
+    workflows = next((e for e in entries if e['path'] == 'workflows'), None)
+    if not workflows:
+        return tree['sha']
+    return create('trees', {'base_tree': tree['sha'], 'tree': [
+        {'path': '.github/workflows', 'mode': '040000', 'type': 'tree', 'sha': None}
+    ]})['sha']
+
+
+def create(kind, payload):
+    out = subprocess.check_output(['gh', 'api', root + '/git/' + kind, '--input', '-'],
+                                  input=json.dumps(payload), text=True)
+    return json.loads(out)
+
+
 if old != up:
     delta = api(root + '/compare/' + up + '...' + old)
-    if delta['files']:
-        # Allow the historical feed switch and revert only if they cancel exactly.
-        base = delta['merge_base_commit']['commit']['tree']['sha']
-        if api(root + '/git/commits/' + old)['tree']['sha'] != base:
-            raise SystemExit('Unexpected mirror changes, refusing to merge')
     if not preview and delta['behind_by']:
-        api(root + '/merges', '-X', 'POST', '-f', 'base=master', '-f', 'head=' + up)
+        base = delta['merge_base_commit']['sha']
+        if api(root + '/git/commits/' + old)['tree']['sha'] != source_tree(base):
+            raise SystemExit('Unexpected mirror changes, refusing to merge')
+        tree = source_tree(up)
+        merged = create('commits', {'tree': tree, 'parents': [old, up],
+                          'message': 'Sync upstream ' + up[:10] + ' without upstream workflows'})
+        api(root + '/git/refs/heads/master', '-X', 'PATCH', '-f', 'sha=' + merged['sha'])
     if not preview:
         mirror = api(root + '/git/ref/heads/master')['object']['sha']
-        if api(root + '/git/commits/' + mirror)['tree']['sha'] != api(root + '/git/commits/' + up)['tree']['sha']:
-            raise SystemExit('Mirror content differs from upstream')
+        if mirror != (merged['sha'] if delta['behind_by'] else old):
+            raise SystemExit('Mirror moved during sync')
         up = mirror
 report(f'master `{old[:10]}` → `{up[:10]}`' + (' (preview)' if preview else ''))
 frozen = set(Path('ci/frozen').read_text().splitlines())
