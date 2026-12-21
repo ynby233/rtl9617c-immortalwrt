@@ -1,0 +1,145 @@
+# 本仓库（Actions-OpenWrt-RTL9617C）defconfig 之后必须为 =y 的包
+#
+# 语法：
+#   每行一个包名        → defconfig 后必须是 CONFIG_PACKAGE_<name>=y
+#   !name               → 必须**不**启用（防撞车）
+#   # 开头 / 空行        → 忽略
+#
+# RTL9617C 全套原生 PON/PE/QoS-v2 + frpc + zerotier
+
+# ---------------------------------------------------------------
+# RTL9617C 原生 PON / PE 协处理器 / QoS-v2 硬件流控与 DPI
+# 注：rtw89/WFO（TYFZA1）属于单机型 DEVICE_PACKAGES，
+#     通过 PER_DEVICE_ROOTFS=y 按机型自动并入，不写进通用清单。
+#     FXS / FTTR 同样只对对应硬件机型生效，不写进通用清单。
+rtl9617c-pon-control
+rtl9617c-pe-offload
+luci-app-rtl9617c-pon
+luci-app-rtl9617c-qos-v2
+luci-app-rtl9617c-pe
+
+# ---------------------------------------------------------------
+# for-zhangbin 插件组合
+luci-app-frpc
+frpc
+luci-app-zerotier
+zerotier
+
+# 硬件转发 / 隧道 / BBR 基础链路
+kmod-nf-flow
+kmod-nft-offload
+kmod-nft-tproxy
+kmod-wireguard
+kmod-tcp-bbr
+
+# 防撞车：不启用 tailscale、Airoha 平台包及与 qos-v2 互斥的 qos v1
+!tailscale
+!luci-app-tailscale-community
+!luci-app-airoha-npu
+!luci-app-rtl9617c-qos
+
+# ---------------------------------------------------------------
+# 以下 80 个包从根目录 .config 自动合并（2026-12-06）
+# 作用：让「校验关键包」步骤覆盖 config 中实际启用的全部包。
+# ---------------------------------------------------------------
+luci-i18n-rtl9617c-pon-zh-cn
+luci-i18n-rtl9617c-qos-v2-zh-cn
+luci-i18n-rtl9617c-pe-zh-cn
+luci
+uhttpd
+uhttpd-mod-ubus
+luci-mod-system
+luci-theme-argon
+luci-i18n-base-zh-cn
+luci-i18n-firewall-zh-cn
+luci-i18n-package-manager-zh-cn
+luci-compat
+luci-lua-runtime
+ucode-mod-lua
+!dnsmasq-full
+!dnsmasq_full_ipset
+dnsmasq
+ip-full
+luci-i18n-frpc-zh-cn
+luci-i18n-zerotier-zh-cn
+luci-app-upnp
+luci-i18n-upnp-zh-cn
+kmod-nft-bridge
+kmod-tun
+kmod-sched-cake
+mount-utils
+iperf3
+ethtool
+curl
+htop
+mtr-nojson
+socat
+conntrack
+kmod-ifb
+kmod-sched-core
+kmod-sched-connmark
+kmod-sched-ctinfo
+kmod-nf-conntrack-netlink
+kmod-inet-diag
+kmod-usb-net
+kmod-usb-net-rndis
+kmod-usb-net-cdc-ncm
+kmod-usb-net-cdc-eem
+iptables-nft
+ip6tables-nft
+iptables-mod-conntrack-extra
+iptables-mod-ipopt
+iptables-mod-tproxy
+iptables-mod-socket
+ip6tables-mod-nat
+kmod-nft-socket
+kmod-nft-compat
+kmod-nft-queue
+kmod-ipt-ipset
+kmod-ipt-ipopt
+kmod-ipt-conntrack
+kmod-ipt-conntrack-extra
+kmod-ipt-tproxy
+kmod-ipt-nat
+kmod-ip6tables
+kmod-ipt-nat6
+kmod-dummy
+libopenssl-conf
+luci-app-filebrowser
+luci-i18n-filebrowser-zh-cn
+ipset
+nftables-json
+!docker
+!dockerd
+!luci-app-dockerman
+!luci-i18n-dockerman-zh-cn
+!docker-compose
+openwrt-keyring
+ca-bundle
+libatomic
+libstdcpp
+libpthread
+librt
+kmod-ovpn-backports
+
+# ---------------------------------------------------------------
+# 机型专属功能包（FXS 电话 / FTTR）由 diy-part1.sh 注入 image/Makefile 的
+# DEVICE_PACKAGES，只按机型生效，不放进全局必选清单；这里只保留互斥保护。
+# ---------------------------------------------------------------
+!tyfza1-fttr-olt
+!rtl9617c-fxs-v90d
+
+# ---------------------------------------------------------------
+# IPTV v2 融合套件（rtl9617c feed: luci-app-rtl9617c-iptv-v2）
+# 注：WITH_RTP2HTTPD 依赖 rtp2httpd 只存在于 immortalwrt/packages，
+#     lyq1996 原生源码的官方 feed 没有，故显式关闭，只校验主包与两个子包。
+# ---------------------------------------------------------------
+luci-app-rtl9617c-iptv-v2
+rtl9617c-iptv-m2u-joiner
+rtl9617c-iptv-msd
+!luci-app-rtl9617c-iptv-v2_WITH_RTP2HTTPD
+
+# ---------------------------------------------------------------
+# 状态页温度挂件（rtl9617c_toys feed）
+# ---------------------------------------------------------------
+luci-app-rtl9617c-status-temp
