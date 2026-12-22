@@ -1,22 +1,16 @@
-# 本仓库（Actions-OpenWrt-RTL9617C）defconfig 之后必须为 =y 的包
+# 本仓库（rtl9617c-immortalwrt）defconfig 之后必须为 =y 的包
 #
 # 语法：
 #   每行一个包名        → defconfig 后必须是 CONFIG_PACKAGE_<name>=y
 #   !name               → 必须**不**启用（防撞车）
 #   # 开头 / 空行        → 忽略
 #
-# RTL9617C 全套原生 PON/PE/QoS-v2 + frpc + zerotier
+# RTL9617C 公共基础包 + frpc + zerotier
 
-# ---------------------------------------------------------------
-# RTL9617C 原生 PON / PE 协处理器 / QoS-v2 硬件流控与 DPI
-# 注：rtw89/WFO（TYFZA1）属于单机型 DEVICE_PACKAGES，
-#     通过 PER_DEVICE_ROOTFS=y 按机型自动并入，不写进通用清单。
-#     FXS / FTTR 同样只对对应硬件机型生效，不写进通用清单。
-rtl9617c-pon-control
-rtl9617c-pe-offload
-luci-app-rtl9617c-pon
-luci-app-rtl9617c-qos-v2
-luci-app-rtl9617c-pe
+# 注：RTL9617C 组件（PON / PE / QoS / IPTV / MultiWAN / 状态挂件）由
+#     workflow_dispatch 的 rtl9617c_* 开关选择，不写进本必选清单；
+#     选中项由「校验可选插件与额外包」步骤动态校验。
+#     rtw89/WFO、FXS 仍由机型 DEVICE_PACKAGES 按硬件能力自动并入。
 
 # ---------------------------------------------------------------
 # for-zhangbin 插件组合
@@ -42,9 +36,6 @@ kmod-tcp-bbr
 # 以下 80 个包从根目录 .config 自动合并（2026-12-06）
 # 作用：让「校验关键包」步骤覆盖 config 中实际启用的全部包。
 # ---------------------------------------------------------------
-luci-i18n-rtl9617c-pon-zh-cn
-luci-i18n-rtl9617c-qos-v2-zh-cn
-luci-i18n-rtl9617c-pe-zh-cn
 luci
 uhttpd
 uhttpd-mod-ubus
@@ -131,15 +122,6 @@ kmod-ovpn-backports
 
 # ---------------------------------------------------------------
 # IPTV v2 融合套件（rtl9617c feed: luci-app-rtl9617c-iptv-v2）
-# 注：WITH_RTP2HTTPD 依赖 rtp2httpd 只存在于 immortalwrt/packages，
-#     lyq1996 原生源码的官方 feed 没有，故显式关闭，只校验主包与两个子包。
+# 注：主包由 workflow 的 rtl9617c_iptv_v2 开关选择；WITH_RTP2HTTPD 固定关闭。
 # ---------------------------------------------------------------
-luci-app-rtl9617c-iptv-v2
-rtl9617c-iptv-m2u-joiner
-rtl9617c-iptv-msd
 !luci-app-rtl9617c-iptv-v2_WITH_RTP2HTTPD
-
-# ---------------------------------------------------------------
-# 状态页温度挂件（rtl9617c_toys feed）
-# ---------------------------------------------------------------
-luci-app-rtl9617c-status-temp
