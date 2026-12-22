@@ -13,6 +13,11 @@
 
 set -o pipefail
 
+# 是否注入 FTTR 组件（workflow_dispatch 的 rtl9617c_fttr 开关，默认开）
+ADD_FTTR="${ADD_FTTR:-true}"
+# 是否注入 FXS 电话组件（workflow_dispatch 的 rtl9617c_fxs 开关，默认开）
+ADD_FXS="${ADD_FXS:-true}"
+
 echo "=========================================="
 echo "拉取可选插件 (diy-part1.sh - RTL9617C)"
 echo "=========================================="
@@ -20,7 +25,8 @@ echo "=========================================="
 # 修复 crysister/rtl9617c-immortalwrt 上游 image/Makefile 中的包名拼写错误：
 # net/conntrack-tools 只产出 conntrack / conntrackd，没有名为 conntrack-tools 的包，
 # 在 PER_DEVICE_ROOTFS=y 下会导致最后 apk 组装 rootfs 报 "conntrack-tools (no such package)"。
-IMG_MK="target/linux/rtl9617c/image/Makefile"
+IMG_MK="target/linux/taurus/image/Makefile"
+[ -f "$IMG_MK" ] || IMG_MK="target/linux/rtl9617c/image/Makefile"
 if [ -f "$IMG_MK" ] && grep -qw 'conntrack-tools' "$IMG_MK"; then
   sed -i 's/\bconntrack-tools\b/conntrack/g' "$IMG_MK"
   echo "✅ 已修正 $IMG_MK 中的 conntrack-tools -> conntrack"
@@ -39,10 +45,13 @@ fi
 if [ -f "$IMG_MK" ]; then
   PYTHONIOENCODING=utf-8 python3 - "$IMG_MK" <<'PY'
 import re
+import os
 import sys
 
 path = sys.argv[1]
 s = open(path, encoding="utf-8").read()
+add_fttr = os.environ.get("ADD_FTTR", "true").strip().lower() == "true"
+add_fxs = os.environ.get("ADD_FXS", "true").strip().lower() == "true"
 
 if "RTL9617C_FXS_PACKAGES :=" not in s:
     print("::warning::源码 image/Makefile 没有 RTL9617C_FXS_PACKAGES，跳过按机型功能包注入")
@@ -56,18 +65,24 @@ if FTTR_VAR not in s:
         r"[ \t]*audio-support kmod-rtl9617c-fxs rtl9617c-fxs-tools[ \t]*$",
         s,
     )
-    if not m:
+    if m:
+        if add_fxs:
+            replacement = (
+                "RTL9617C_FXS_PACKAGES := \\\n"
+                "\taudio-support kmod-sound-core kmod-rtl9617c-fxs rtl9617c-fxs-tools \\\n"
+                "\trtl9617c-fxs-h248 luci-app-rtl9617c-fxs luci-i18n-rtl9617c-fxs-zh-cn\n"
+            )
+        else:
+            replacement = "RTL9617C_FXS_PACKAGES :=\n"
+        if add_fttr:
+            replacement += (
+                "\nRTL9617C_TYFZA1_FTTR_PACKAGES := \\\n"
+                "\topenwrt-fttr luci-app-fttr kmod-tyfza1-cane-fpga\n"
+            )
+        s = s[:m.start()] + replacement + s[m.end():]
+    elif "kmod-sound-core" not in s or "luci-app-rtl9617c-fxs" not in s:
         print("::error::RTL9617C_FXS_PACKAGES 定义与预期不符，无法注入机型功能包")
         sys.exit(1)
-    replacement = (
-        "RTL9617C_FXS_PACKAGES := \\\n"
-        "\taudio-support kmod-sound-core kmod-rtl9617c-fxs rtl9617c-fxs-tools \\\n"
-        "\trtl9617c-fxs-h248 luci-app-rtl9617c-fxs luci-i18n-rtl9617c-fxs-zh-cn\n"
-        "\n"
-        "RTL9617C_TYFZA1_FTTR_PACKAGES := \\\n"
-        "\topenwrt-fttr luci-app-fttr kmod-tyfza1-cane-fpga\n"
-    )
-    s = s[:m.start()] + replacement + s[m.end():]
 
 FTTR_DEVICES = [
     "tianyi_tyfza1_2p5g",
@@ -76,7 +91,7 @@ FTTR_DEVICES = [
     "tianyi_tyfza1_4ge_asic",
 ]
 
-for dev in FTTR_DEVICES:
+for dev in (FTTR_DEVICES if add_fttr else []):
     start = s.find(f"define Device/{dev}\n")
     if start < 0:
         print(f"::error::image/Makefile 缺少 Device/{dev} 定义")
@@ -129,7 +144,7 @@ CAPS = {
     ),
     "FTTR": (
         FTTR_VAR,
-        set(FTTR_DEVICES),
+        set(FTTR_DEVICES) if add_fttr else set(),
     ),
 }
 
@@ -153,7 +168,10 @@ for label, (var, expected) in CAPS.items():
         sys.exit(1)
 
 open(path, "w", encoding="utf-8", newline="\n").write(s)
-print("✅ 已按机型注入 FXS/FTTR 功能包，并完成 WiFi/FXS/FTTR 机型分组自检")
+print(
+    f"✅ 机型功能包注入完成（FXS={'on' if add_fxs else 'off'}, "
+    f"FTTR={'on' if add_fttr else 'off'}），完成 WiFi/FXS/FTTR 机型分组自检"
+)
 PY
   rc=$?
   if [ "$rc" -eq 2 ]; then
@@ -216,11 +234,15 @@ else
 fi
 
 FTTR_CORE_FEED="${GITHUB_WORKSPACE:-$PWD}/fttr_core-feed"
-# 上游 rtl9617c-packages 已把 openwrt-fttr 子模块分支从 feat/tianyi-tyfza1
-# 切到 main（TYFZA1 优化已合入 main 并带安全加固），这里跟随保持一致。
-if ! clone https://github.com/LazuliKao/openwrt-fttr.git "$FTTR_CORE_FEED" main; then
-  echo "::error::openwrt-fttr (main) 拉取失败"
-  exit 1
+# 优先使用 crysister/openwrt-fttr（已补充 TARGET_taurus || TARGET_rtl9617c 双目标支持）
+if ! clone https://github.com/crysister/openwrt-fttr.git "$FTTR_CORE_FEED" main; then
+  echo "::warning::crysister/openwrt-fttr 拉取失败，回退上游 LazuliKao/openwrt-fttr 并自动补齐 TARGET_taurus 兼容"
+  if ! clone https://github.com/LazuliKao/openwrt-fttr.git "$FTTR_CORE_FEED" main; then
+    echo "::error::openwrt-fttr (main) 拉取失败"
+    exit 1
+  fi
+  sed -i 's/\bTARGET_rtl9617c\b/TARGET_taurus || TARGET_rtl9617c/g' "$FTTR_CORE_FEED/fttr/Makefile"
+  sed -i 's/@TARGET_rtl9617c/@(TARGET_taurus||TARGET_rtl9617c)/g' "$FTTR_CORE_FEED/tyfza1-cane-fpga/Makefile"
 fi
 if [ -f "$FTTR_CORE_FEED/fttr/Makefile" ] && [ -f "$FTTR_CORE_FEED/tyfza1-cane-fpga/Makefile" ]; then
   if ! grep -q 'src-link fttr_core ' feeds.conf.default; then
@@ -249,13 +271,14 @@ fi
 
 # ---------------------------------------------------------
 # 插件开关
+# 默认值可被环境变量覆盖（workflow_dispatch 的可选插件开关）
 # ---------------------------------------------------------
-ADD_ZEROTIER_LUCI=true  # luci-app-zerotier（若上游 feeds 已用 immortalwrt/luci 则自动跳过防撞车）
+ADD_ZEROTIER_LUCI="${ADD_ZEROTIER_LUCI:-true}"  # luci-app-zerotier（若上游 feeds 已用 immortalwrt/luci 则自动跳过防撞车）
 
-ADD_PASSWALL2=false     # luci-app-passwall2
-ADD_OPENCLASH=false     # luci-app-openclash ⚠ 依赖 Ruby/Rust，编译极慢
-ADD_MOSDNS=false        # luci-app-mosdns
-ADD_LUCKY=false         # luci-app-lucky（DDNS + socat）
+ADD_PASSWALL2="${ADD_PASSWALL2:-false}"   # luci-app-passwall2
+ADD_OPENCLASH="${ADD_OPENCLASH:-false}"   # luci-app-openclash ⚠ 依赖 Ruby/Rust，编译极慢
+ADD_MOSDNS="${ADD_MOSDNS:-false}"         # luci-app-mosdns
+ADD_LUCKY="${ADD_LUCKY:-false}"           # luci-app-lucky（DDNS + 反向代理）
 
 USES_IMMORTAL_LUCI=false
 if [ -f feeds.conf.default ] && grep -qi 'immortalwrt/luci' feeds.conf.default; then
@@ -297,8 +320,14 @@ fi
 # passwall2
 # ---------------------------------------------------------
 if [ "$ADD_PASSWALL2" = "true" ]; then
-  clone https://github.com/Openwrt-Passwall/openwrt-passwall2 "$PKG_DIR/openwrt-passwall2" main
-  clone https://github.com/xiaorouji/openwrt-passwall-packages "$PKG_DIR/openwrt-passwall-packages" main
+  if ! clone https://github.com/Openwrt-Passwall/openwrt-passwall2 "$PKG_DIR/openwrt-passwall2" main; then
+    echo "::error::openwrt-passwall2 拉取失败"
+    exit 1
+  fi
+  if ! clone https://github.com/xiaorouji/openwrt-passwall-packages "$PKG_DIR/openwrt-passwall-packages" main; then
+    echo "::error::openwrt-passwall-packages 拉取失败"
+    exit 1
+  fi
 fi
 
 # ---------------------------------------------------------
@@ -306,9 +335,16 @@ fi
 # ---------------------------------------------------------
 if [ "$ADD_OPENCLASH" = "true" ]; then
   echo "::warning::OpenClash 会触发 Ruby/Rust 编译，耗时极长"
-  clone https://github.com/vernesong/OpenClash "$PKG_DIR/OpenClash" master
-  mv "$PKG_DIR/OpenClash/luci-app-openclash" "$PKG_DIR/luci-app-openclash" 2>/dev/null
+  if ! clone https://github.com/vernesong/OpenClash "$PKG_DIR/OpenClash" master; then
+    echo "::error::OpenClash 拉取失败"
+    exit 1
+  fi
+  mv "$PKG_DIR/OpenClash/luci-app-openclash" "$PKG_DIR/luci-app-openclash" 2>/dev/null || true
   rm -rf "$PKG_DIR/OpenClash"
+  if [ ! -f "$PKG_DIR/luci-app-openclash/Makefile" ]; then
+    echo "::error::luci-app-openclash Makefile 不存在（OpenClash 仓库结构可能变化）"
+    exit 1
+  fi
 fi
 
 # ---------------------------------------------------------
@@ -327,13 +363,21 @@ if [ "$ADD_MOSDNS" = "true" ]; then
     echo "✅ 已拷贝: luci-app-mosdns（本体用 feeds）"
   else
     echo "::error::luci-app-mosdns 拉取失败或结构变化"
+    exit 1
   fi
   rm -rf "$MD_TMP"
 fi
 
 # --- lucky ---
 if [ "$ADD_LUCKY" = "true" ]; then
-  clone https://github.com/sirpdboy/luci-app-lucky "$PKG_DIR/luci-app-lucky" main
+  if ! clone https://github.com/sirpdboy/luci-app-lucky "$PKG_DIR/luci-app-lucky" main; then
+    echo "::error::luci-app-lucky 拉取失败"
+    exit 1
+  fi
+  if [ ! -f "$PKG_DIR/luci-app-lucky/luci-app-lucky/Makefile" ] && [ ! -f "$PKG_DIR/luci-app-lucky/Makefile" ]; then
+    echo "::error::luci-app-lucky 目录结构不符（缺少 luci-app-lucky/Makefile）"
+    exit 1
+  fi
 fi
 
 # ---------------------------------------------------------
