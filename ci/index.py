@@ -45,7 +45,7 @@ def filename(tag, channel, device):
 
 def prepare(folder, tag, plans):
     require(set(plans)==set(CHANNELS), 'Both channels required')
-    for key in ('feeds','components','fttr_fix','baseline_wfo','wfo','fttr','packages','fingerprint','ci'):
+    for key in ('feeds','components','baseline_wfo','wfo','fttr','packages','fingerprint','ci'):
         require(plans['Upstream'][key]==plans['Personal'][key], 'Mismatched '+key)
     for key,path in [('wfo','rtl9617c-wfo'),('fttr','openwrt-fttr')]:
         require(plans['Upstream'][key]==plans['Upstream']['components'][path]['sha'],'Wrong '+key+' revision')
@@ -65,6 +65,18 @@ def prepare(folder, tag, plans):
                 require(raw[:4]==bytes.fromhex('d00dfeed') and board_name(device).encode() in raw[-4096:],'Missing FIT board metadata')
                 require(1048576 < len(raw) <= 134217728,'Invalid size')
                 manifest=next(src.glob('*.manifest')).read_text()
+                config=(src/'full.config').read_text().splitlines()
+                profile=board_name(device).replace(',','_').replace('-','_')
+                require(f'CONFIG_TARGET_taurus_generic_DEVICE_{profile}=y' in config,'Wrong Taurus profile: '+device)
+                modules=(src/'submodules.txt').read_text()
+                for path,part in lock['components'].items():
+                    require(f"{part['sha']} {path} " in modules, 'Incorrect submodule '+part['url'])
+                if device=='pt1570-h10-ct':
+                    require('kmod-tyfza1-cane-fpga ' not in manifest and 'openwrt-fttr ' not in manifest,'Unexpected FTTR on Youhua')
+                elif channel=='Personal':
+                    require('openwrt-fttr ' in manifest and 'kmod-tyfza1-cane-fpga ' in manifest,'Missing FTTR')
+                    status=(src/'patches/status.txt').read_text()
+                    require(re.search(r'^(personal|upstream) 021-umm1001m-dba\.patch$',status,re.M),'Missing DBA patch status')
                 require(('luci-app-tyf-update ' in manifest)==(channel=='Personal'),'OTA selection mismatch')
                 if channel=='Personal':
                     require('luci-theme-argon ' in manifest,'Missing Argon')
@@ -115,7 +127,7 @@ def publish():
         if d+'.json' in entries:
             require(read(d+'.json')['run']<run,'Refusing OTA rollback')
     assets_url=f'https://github.com/{REPO}/releases/download/{tag}/'
-    notes=['六份升级镜像使用同一批依赖。请先核对板型并备份配置。友华仅限电信 CT 2.5G 版，尚未实机验证。','','| 版本 | TYFZA1 ASIC | TYFZA1 FPGA | PT1570-H10-CT |','|---|---|---|---|']
+    notes=['本批固件面向 Taurus 平台。升级前请核对板型并备份配置。友华仅限电信 CT 2.5G 版。本批镜像未经实机验证。','','| 版本 | TYFZA1 ASIC | TYFZA1 FPGA | PT1570-H10-CT |','|---|---|---|---|']
     for channel in CHANNELS:
         links=[f'[下载]({assets_url}{filename(tag,channel,d)})' for d in BOARDS]
         notes.append('| '+' | '.join(['上游原版' if channel=='Upstream' else '个人自用版']+links)+' |')
@@ -125,10 +137,10 @@ def publish():
         for line in status.read_text().splitlines():
             kind,name=line.split()
             text='已由上游包含' if kind=='upstream' else '自用版追加'
+            number=int(name.split('-')[0])
             if '-umm1001m-' in name:
-                link='[FTTR #16](https://github.com/LazuliKao/openwrt-fttr/pull/16)（仅自用 ASIC）'
+                link=f'[FTTR #{number}](https://github.com/LazuliKao/openwrt-fttr/pull/{number})（TYFZA1 自用 ASIC 和 FPGA）'
             else:
-                number=int(name.split('-')[0])
                 link=f'[WFO #{number}](https://github.com/crysister/rtl9617c-wfo/pull/{number})'
             notes.append(f'- {text} {link} · {name}')
     if previous.get('upstream') and previous['upstream']!=plans['Upstream']['source']:
@@ -136,7 +148,10 @@ def publish():
         notes+=['','本期上游变更','']+['- '+c['commit']['message'].splitlines()[0] for c in changes['commits'][-12:]]
     notes+=['','<details><summary>构建记录</summary>','']
     notes+=[f"- {k} `{v['source']}`" for k,v in plans.items()]
-    notes+=[f"- WFO `{plans['Upstream']['wfo']}`",f'- [构建任务](https://github.com/{REPO}/actions/runs/{run})','','</details>']
+    for path in ('rtl9617c-wfo','openwrt-fttr'):
+        component=plans['Upstream']['components'][path]
+        notes.append(f"- [{path}]("+component['url'].removesuffix('.git')+'/commit/'+component['sha']+')')
+    notes+=[f'- [构建任务](https://github.com/{REPO}/actions/runs/{run})','','</details>']
     Path('notes.md').write_text('\n'.join(notes))
     releases=api('releases?per_page=50')
     old=next((r for r in releases if r['tag_name']==tag),None)

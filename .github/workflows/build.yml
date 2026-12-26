@@ -128,15 +128,25 @@ jobs:
             src/staging_dir/toolchain-*
             src/build_dir/toolchain-*
           key: tc24-${{ needs.plan.outputs.key }}-${{ matrix.device }}-${{ hashFiles('src/.config','src/toolchain/**/Makefile','src/tools/Makefile') }}-${{ matrix.sha }}
+      - name: Download source archives
+        if: env.MODE == 'image'
+        shell: bash
+        run: bash ci/build.sh download 2>&1 | tee download.log
       - name: Compile and verify
         shell: bash
-        run: bash ci/build.sh compile 2>&1 | tee build.log
+        run: |
+          bash ci/build.sh compile 2>&1 | tee build.log | awk '
+            {print; fflush()}
+            !reported && /make\[[0-9]+\] .* -C .* (compile|install|host-compile)/ {
+              print "::notice title=Build started::" $0; fflush(); reported=1
+            }'
       - if: always()
         uses: actions/upload-artifact@v6
         with:
           name: logs-${{ matrix.channel }}-${{ matrix.device }}
           path: |
             config.log
+            download.log
             build.log
             out/*/full.config
             out/*/lock.json

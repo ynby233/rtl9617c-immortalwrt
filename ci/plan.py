@@ -24,7 +24,7 @@ def plan(env):
     if dev not in ('asic','fpga','pt1570-h10-ct','both') or kind not in ('image','wfo','pe'):
         raise ValueError('Invalid target')
     if batch and (dev != 'both' or kind != 'image' or revision):
-        raise ValueError('A release requires both boards, mode=image and no revision override')
+        raise ValueError('A release requires all three boards, mode=image and no revision override')
     if revision and not re.fullmatch('[a-f0-9]{40}', revision):
         raise ValueError('Use a full revision hash')
     run = api(f"{repo}/actions/runs/{env['GITHUB_RUN_ID']}")
@@ -91,21 +91,7 @@ def plan(env):
     elif 'wfo' in pins:
         radio['sha']=pins['wfo']
     fttr=components['openwrt-fttr']['sha']
-    fix={}
-    if 'personal' in refs:
-        project='LazuliKao/openwrt-fttr'
-        pr=api(project+'/pulls/16')
-        if pr['merged']:
-            if api(f"{project}/compare/{pr['merge_commit_sha']}...{fttr}")['behind_by']:
-                raise ValueError('FTTR changed during planning')
-            fix=dict(merged=True,head=pr['merge_commit_sha'])
-        else:
-            if pr['head']['repo']['full_name']!='ynby233/openwrt-fttr' or pr['head']['ref']!='fix/umm1001m-fttr':
-                raise ValueError('Unexpected FTTR patch source')
-            head=pr['head']['sha']
-            delta=api(f'{project}/compare/{fttr}...{head}')
-            fix=dict(merged=delta['ahead_by']==0,head=head,base=delta['merge_base_commit']['sha'])
-    spec=dict(feeds=lock,components=components,wfo=radio['sha'],baseline_wfo=radio['baseline'],fttr=fttr,fttr_fix=fix,packages=packages_repo)
+    spec=dict(feeds=lock,components=components,wfo=radio['sha'],baseline_wfo=radio['baseline'],fttr=fttr,packages=packages_repo)
     hashes=[*refs.values(),*[v[1] for v in lock.values()],*[v['sha'] for v in components.values()]]
     if not all(re.fullmatch('[a-f0-9]{40}',s) for s in hashes):
         raise ValueError('Invalid lock')

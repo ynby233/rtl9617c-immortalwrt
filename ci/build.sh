@@ -12,7 +12,13 @@ case "$DEVICE" in
 esac
 out="$root/out/$DEVICE"
 mkdir -p "$out" "$CCACHE_DIR" dl
-required=(kmod-rtl9617c-wfo wpad-mbedtls luci)
+target=taurus
+if [[ ! -f target/linux/taurus/Makefile && -f target/linux/rtl9617c/Makefile ]]; then
+  target=rtl9617c
+fi
+platform="target/linux/$target"
+[[ -f $platform/Makefile ]]
+required=(kmod-rtl9617c-wfo rtl9617c-wfo-firmware wpad-mbedtls luci)
 if [[ $CHANNEL == Personal ]]; then
   required+=(luci-app-tyf-update luci-theme-argon iperf3 htop tcpdump-mini)
   if [[ $family == tyfza1 ]]; then required+=(openwrt-fttr kmod-tyfza1-cane-fpga); fi
@@ -43,10 +49,10 @@ if [[ $1 == config ]]; then
   git -C feeds/rtl9617c submodule status --recursive > "$out/submodules.txt"
   [[ $(wc -l < "$out/submodules.txt") -ge $(jq '.components|length' <<<"$PLAN") ]]
   ./scripts/feeds update -i rtl9617c
-  # The pinned Rust CI LLVM object was retired. Supply its exact rustup
-  # compiler and musl target instead, leaving package Cargo.lock files intact.
+  # Use the matching rustup toolchain for this feed revision, without
+  # depending on expired LLVM artifacts or rebuilding LLVM for each board.
   rust=feeds/packages/lang/rust/Makefile
-  if grep -q '^PKG_VERSION:=1[.]96[.]1$' "$rust" && grep -q 'llvm.download-ci-llvm=true' "$rust"; then
+  if grep -q '^PKG_VERSION:=1[.]96[.]1$' "$rust" && grep -q '^define Host/Compile$' "$rust"; then
     rustup toolchain install 1.96.1 --profile minimal --target aarch64-unknown-linux-musl
     rustup default 1.96.1
     rustc -Vv > "$out/rust-version.txt"
@@ -77,31 +83,29 @@ RUST
     git -C feeds/packages diff -- lang/rust/Makefile > "$out/rust-host.patch"
   fi
   ./scripts/feeds install -a
-  cp "$root/ci/common.config" .config
+  sed "s/^CONFIG_TARGET_taurus/CONFIG_TARGET_$target/" "$root/ci/common.config" > .config
   if [[ $family == pt1570 ]]; then
     sed -i '/^CONFIG_PACKAGE_luci-app-fttr=/d' .config
     printf '# CONFIG_PACKAGE_%s is not set\n' luci-app-fttr openwrt-fttr kmod-tyfza1-cane-fpga >> .config
   fi
-  printf 'CONFIG_TARGET_rtl9617c_generic_DEVICE_%s=y\n' "$board" >> .config
+  profile="CONFIG_TARGET_${target}_generic_DEVICE_${board}=y"
+  echo "$profile" >> .config
   if [[ $(jq -r .config <<<"$PLAN") == personal ]]; then
     bash tyfza1/install.sh "$DEVICE" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
   fi
   make defconfig
   cp .config "$out/full.config"
-  grep -qx "CONFIG_TARGET_rtl9617c_generic_DEVICE_${board}=y" .config
+  grep -qx "$profile" .config
   if [[ $family == pt1570 ]]; then
     if grep -Eq '^CONFIG_PACKAGE_(luci-app-fttr|openwrt-fttr|kmod-tyfza1-cane-fpga)=y' .config; then
       echo '::error::Unexpected TYFZA1 FTTR on Youhua'; exit 1
     fi
   elif [[ $CHANNEL == Personal ]]; then
     grep -qx 'CONFIG_FTTR_PLATFORM_TIANYI_TYFZA1=y' .config
-    if [[ $DEVICE == asic ]]; then
-      grep -Eq '^(personal|upstream) .*umm1001m-' "$out/patches/status.txt"
-      for patch in "$out"/patches/*umm1001m-*.patch; do
-        [[ -f $patch ]] || continue
-        git -C feeds/rtl9617c/openwrt-fttr apply --reverse --check "$patch"
-      done
-    fi
+    for patch in "$out"/patches/*umm1001m-*.patch; do
+      [[ -f $patch ]] || continue
+      git -C feeds/rtl9617c/openwrt-fttr apply --reverse --check "$patch"
+    done
   fi
   for p in "${required[@]}"; do
     grep -qx "CONFIG_PACKAGE_${p}=y" .config || { echo "::error::Missing config for $p"; exit 1; }
@@ -110,11 +114,18 @@ RUST
   ./scripts/diffconfig.sh > "$out/seed.config"
   exit 0
 fi
+if [[ $1 == download ]]; then
+  for pass in 1 2 3; do make -j8 download && break; [[ $pass != 3 ]] || exit 1; done
+  exit 0
+fi
+[[ $1 == compile ]]
 jobs=$(nproc)
 if [[ $MODE == image ]]; then
-  for pass in 1 2 3; do make -j8 download && break; [[ $pass != 3 ]] || exit 1; done
-  make -j"$jobs" || make -j1 V=s
-  folder=bin/targets/rtl9617c/generic
+  if ! make -j"$jobs"; then
+    echo '::warning::Parallel build failed. Retrying serially with verbose logs.'
+    make -j1 V=s
+  fi
+  folder=bin/targets/$target/generic
   shopt -s nullglob
   upgrade=("$folder"/*-"$board"-squashfs-sysupgrade.itb)
   recovery=("$folder"/*-"$board"-initramfs-recovery.itb)
@@ -130,20 +141,25 @@ if [[ $MODE == image ]]; then
   for f in "$folder"/profiles.json "$folder"/*.bom.cdx.json; do [[ ! -f $f ]] || cp "$f" "$out/"; done
 else
   if [[ $MODE == pe ]]; then
-    make -C feeds/rtl9617c/rtl9617c-wfo/firmware LINUX_DIR="$PWD/target/linux/rtl9617c/files-6.18" clean all
-    cp feeds/rtl9617c/rtl9617c-wfo/firmware/pe-radio.bin "$out/"
-    cd "$out"; find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
-    exit 0
-  fi
-  make -j"$jobs" tools/install
-  make -j"$jobs" toolchain/install
-  make -j"$jobs" target/compile
-  make -j"$jobs" package/feeds/rtl9617c/rtl9617c-wfo/compile V=s
-  find build_dir -path '*/rtl9617c-wfo-*/firmware/pe-radio.bin' -exec cp '{}' "$out/" \;
-  [[ -s $out/pe-radio.bin ]]
-  if [[ $MODE == wfo ]]; then
+    kernel=$(sed -n 's/^KERNEL_PATCHVER:=[[:space:]]*//p' "$platform/Makefile")
+    [[ -d $platform/files-$kernel/include ]]
+    radio=feeds/rtl9617c/rtl9617c-wfo/firmware
+    make -C "$radio" LINUX_DIR="$PWD/$platform/files-$kernel" clean all
+  else
+    make -j"$jobs" tools/install
+    make -j"$jobs" toolchain/install
+    make -j"$jobs" target/compile
+    make -j"$jobs" package/feeds/rtl9617c/rtl9617c-wfo/compile V=s
+    mapfile -t dirs < <(find build_dir -type d -path '*/rtl9617c-wfo-*/firmware')
+    [[ ${#dirs[@]} == 1 ]]
+    radio=${dirs[0]}
     find bin -name '*rtl9617c-wfo*.apk' -exec cp '{}' "$out/" \;
     ls "$out"/*wfo*.apk
   fi
+  for side in rx tx; do
+    file="pe-radio-$side.bin"
+    [[ -s $radio/$file ]]
+    cp "$radio/$file" "$out/"
+  done
 fi
 cd "$out"; find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
