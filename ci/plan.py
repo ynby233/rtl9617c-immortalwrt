@@ -92,6 +92,8 @@ def plan(env):
         radio['sha']=pins['wfo']
     fttr=components['openwrt-fttr']['sha']
     spec=dict(feeds=lock,components=components,wfo=radio['sha'],baseline_wfo=radio['baseline'],fttr=fttr,packages=packages_repo)
+    if batch:
+        spec['mirror'] = api(f'{repo}/git/ref/heads/master')['object']['sha']
     hashes=[*refs.values(),*[v[1] for v in lock.values()],*[v['sha'] for v in components.values()]]
     if not all(re.fullmatch('[a-f0-9]{40}',s) for s in hashes):
         raise ValueError('Invalid lock')

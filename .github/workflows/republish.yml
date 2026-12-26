@@ -1,0 +1,37 @@
+name: Retry failed firmware release
+run-name: Retry release for build ${{ inputs.run_id }}
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Original six-image build run ID with a failed release job
+        required: true
+        type: string
+permissions:
+  contents: write
+  actions: read
+concurrency: tyf-official-release
+jobs:
+  publish:
+    if: github.repository == 'ynby233/rtl9617c-immortalwrt' && github.ref == 'refs/heads/ci'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      BUILD_ID: ${{ inputs.run_id }}
+    steps:
+      - uses: actions/checkout@v6
+        with: {persist-credentials: false}
+      - name: Confirm the original batch and failed release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 ci/republish.py check
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: result-*
+          path: artifacts
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.run_id }}
+      - name: Verify the original artifacts, publish and update OTA
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 ci/republish.py publish

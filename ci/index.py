@@ -5,9 +5,10 @@ import json
 import os
 import re
 import subprocess
+import shutil
 from datetime import datetime
 from pathlib import Path
-from zipfile import ZipFile, ZIP_DEFLATED
+from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 
 BOARDS = ('asic', 'fpga', 'pt1570-h10-ct')
 CHANNELS = {'Upstream': 'master', 'Personal': 'personal'}
@@ -52,6 +53,14 @@ def prepare(folder, tag, plans):
     require(re.fullmatch('[0-9]{8}-[0-9]{4}', tag),'Bad release timestamp')
     folder.mkdir(exist_ok=True)
     prefix='RTL9617C-'+tag
+    # Artifact downloads get fresh mtimes. Keep SHA256SUMS reproducible on retries.
+    timestamp = datetime.strptime(tag, '%Y%m%d-%H%M').timetuple()[:6]
+    def pack(archive, path, name):
+        member = ZipInfo(name, timestamp)
+        member.compress_type = ZIP_DEFLATED
+        member.external_attr = 0o100644 << 16
+        with path.open('rb') as src, archive.open(member, 'w') as dst:
+            shutil.copyfileobj(src, dst)
     with ZipFile(folder/(prefix+'-Recovery.zip'),'w',ZIP_DEFLATED) as recovery, ZipFile(folder/(prefix+'-Buildinfo.zip'),'w',ZIP_DEFLATED) as info:
         for channel,branch in CHANNELS.items():
             for device in BOARDS:
@@ -83,10 +92,10 @@ def prepare(folder, tag, plans):
                 rescue=src/(image.stem+'-Recovery.itb')
                 require(rescue.read_bytes()[:4]==bytes.fromhex('d00dfeed'),'Invalid recovery')
                 (folder/name).write_bytes(raw)
-                recovery.write(rescue,rescue.name)
+                pack(recovery,rescue,rescue.name)
                 for p in sorted(src.rglob('*')):
                     if p.is_file() and p.suffix!='.itb':
-                        info.write(p,f'{channel}/{device}/'+p.relative_to(src).as_posix())
+                        pack(info,p,f'{channel}/{device}/'+p.relative_to(src).as_posix())
     assets=sorted(folder.glob('*.itb'))+sorted(folder.glob('*.zip'))
     require(len(assets)==8,'Unexpected asset set')
     (folder/'SHA256SUMS').write_text(''.join(f'{sha(p)}  {p.name}\n' for p in assets))
@@ -105,13 +114,22 @@ def entry(tag, device, assets, path, run, attempt):
                 asset=item['id'],sha256=sha(f),size=item['size'],run=run,attempt=attempt)
 
 
-def publish():
-    tag=os.environ['TAG']
-    plans=json.loads(os.environ['PLANS'])
+def release_target(plans):
+    # master mirrors the compiled source without the upstream release workflow.
+    upstream=plans['Upstream']['source']
+    target=plans['Upstream'].get('mirror') or api('git/ref/heads/master')['object']['sha']
+    require(re.fullmatch('[0-9a-f]{40}',target) and re.fullmatch('[0-9a-f]{40}',upstream),'Invalid release source')
+    delta=api(f'compare/{upstream}...{target}')
+    require(not delta['behind_by'] and len(delta['files']) < 300 and all(
+        f['status']=='removed' and f['filename'].startswith('.github/workflows/')
+        for f in delta['files']), 'Mirror differs from compiled source outside upstream workflows')
+    return target
+
+
+def publish(tag, plans, run, attempt):
     folder=Path('public')
     files=prepare(folder,tag,plans)
-    run=int(os.environ['GITHUB_RUN_ID'])
-    attempt=int(os.environ['GITHUB_RUN_ATTEMPT'])
+    target=release_target(plans)
     stamp=datetime.strptime(tag,'%Y%m%d-%H%M')
     title='TYFZA1 4GE + PT1570-H10-CT 2.5G · '+stamp.strftime('%Y-%m-%d')
     parent=api('git/ref/heads/updates')['object']['sha']
@@ -148,6 +166,7 @@ def publish():
         notes+=['','本期上游变更','']+['- '+c['commit']['message'].splitlines()[0] for c in changes['commits'][-12:]]
     notes+=['','<details><summary>构建记录</summary>','']
     notes+=[f"- {k} `{v['source']}`" for k,v in plans.items()]
+    notes.append(f'- 发布标签对应的源码镜像 `{target}`')
     for path in ('rtl9617c-wfo','openwrt-fttr'):
         component=plans['Upstream']['components'][path]
         notes.append(f"- [{path}]("+component['url'].removesuffix('.git')+'/commit/'+component['sha']+')')
@@ -156,10 +175,11 @@ def publish():
     releases=api('releases?per_page=50')
     old=next((r for r in releases if r['tag_name']==tag),None)
     if old is None:
-        subprocess.run(['gh','release','create',tag,*map(str,files),'-R',REPO,'--draft','--target',plans['Upstream']['source'],'--title',title,'--notes-file','notes.md'],check=True)
+        require(not api('git/matching-refs/tags/'+tag), 'Existing tag without a matching release')
+        subprocess.run(['gh','release','create',tag,*map(str,files),'-R',REPO,'--draft','--target',target,'--title',title,'--notes-file','notes.md'],check=True)
         old=next(r for r in api('releases?per_page=50') if r['tag_name']==tag)
     else:
-        require('/actions/runs/'+str(run) in old['body'],'Tag owned by another run')
+        require(f'/actions/runs/{run})' in old['body'] and old['target_commitish']==target,'Tag owned by another run or source')
         if old['draft']:
             subprocess.run(['gh','release','upload',tag,*map(str,files),'-R',REPO,'--clobber'],check=True)
     release=api('releases/'+str(old['id']))
@@ -167,8 +187,6 @@ def publish():
     require(set(assets)=={p.name for p in files},'Unexpected asset set on GitHub')
     for p in files:
         a=assets[p.name]
-        if p.suffix=='.zip' and not release['draft']:
-            continue # regenerated ZIP timestamps can differ on an index-only retry
         require(a['state']=='uploaded' and a['digest']=='sha256:'+sha(p),'Upload failed: '+p.name)
     if release['draft']:
         release=api('releases/'+str(old['id']),dict(draft=False,make_latest='true'),'PATCH')
@@ -187,4 +205,5 @@ def publish():
 
 
 if __name__=='__main__':
-    publish()
+    publish(os.environ['TAG'], json.loads(os.environ['PLANS']),
+            int(os.environ['GITHUB_RUN_ID']), int(os.environ['GITHUB_RUN_ATTEMPT']))
