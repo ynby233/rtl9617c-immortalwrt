@@ -57,7 +57,7 @@ async function tyfCheck(view, capacity, overlay, ev) {
         const display = (value, fallback) => /^\d{8}-\d{4}$/.test(value) ?
             value.replace(/^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})$/, '$1-$2-$3 $4:$5') : fallback;
         ui.showModal('发现新的自用固件', [
-            E('p', [repo + ' · TYFZA1 4GE ' + board.toUpperCase()]),
+            E('p', [repo + ' · ' + (board === 'pt1570-h10-ct' ? 'PT1570-H10-CT 2.5G' : 'TYFZA1 4GE ' + board.toUpperCase())]),
             E('p', [display(previousDate, '已安装版') + ' → ' + display(newDate, '旧格式版本') + '（北京时间）' + ' · ' + (+size/1048576).toFixed(1) + ' MiB']),
             E('p', [E('a', {href:'https://github.com/' + repo + '/actions/runs/' + next, target:'_blank', rel:'noopener'}, '查看构建记录')]),
             E('p', '建议先备份。下载校验后仍需在系统升级页确认才会写入。'),
