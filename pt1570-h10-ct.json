@@ -1,0 +1,14 @@
+{
+  "repo": "ynby233/rtl9617c-immortalwrt",
+  "channel": "personal",
+  "device": "pt1570-h10-ct",
+  "board": "youhua,pt1570-h10-ct-2p5g",
+  "tag": "20261226-2258",
+  "release_tag": "20261226-2258",
+  "filename": "PT1570-H10-CT-2.5G-20261226-2258-Personal.itb",
+  "asset": 947493484,
+  "sha256": "1f0b9cfc4cdd51c92c21a92ad99feb38e6b931beff579f4f2f87c35e39fcdff0",
+  "size": 17563938,
+  "run": 51964698553,
+  "attempt": 1
+}
