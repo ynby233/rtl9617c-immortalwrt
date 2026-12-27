@@ -180,7 +180,8 @@
 		},
 		"bss_transition": {
 			"description": "BSS Transition Management",
-			"type": "boolean"
+			"type": "boolean",
+			"default": true
 		},
 		"bssid": {
 			"description": "Override the BSSID of the network",
@@ -457,7 +458,8 @@
 		},
 		"ieee80211k": {
 			"description": "Enables Radio Resource Measurement (802.11k) support",
-			"type": "boolean"
+			"type": "boolean",
+			"default": true
 		},
 		"ieee80211r": {
 			"description": "Enables fast BSS transition (802.11r) support.",
@@ -1220,7 +1222,8 @@
 		},
 		"wpa_group_rekey": {
 			"description": "Time interval for rekeying GTK (broadcast/multicast encryption keys)",
-			"type": "number"
+			"type": "number",
+			"default": 3600
 		},
 		"wpa_master_rekey": {
 			"type": "alias",

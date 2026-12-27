@@ -1,19 +1,21 @@
 From: RTL9617C Phase 4A <noreply@openwrt.org>
-Subject: [PATCH] wifi: rtw89: add AP 2x2 VHT/HE SU-Beamformer with FW sounding and TX duty thermal guard
+Subject: [PATCH] wifi: rtw89: add AP SU-BFER, thermal guard, per-STA TPC, and spatial reuse
 
-Add two AP-mode features for RTL8852C and RTL8192XB when running AP firmware:
+Add AP-mode RF/MAC features for RTL8852C and RTL8192XB when running AP firmware:
 
 1. 2x2 VHT/HE SU-Beamformer + AP FW periodic sounding (gated by module param
    ap_su_bfer, default true):
    - Advertises 2x2 VHT SU-Beamformer (5 GHz) and 2x2 HE SU-Beamformer (2.4/5 GHz)
      capabilities so hostapd enables SU-Beamformer automatically.
-   - Programs OEM-verified BFER RF LUT entries (8852C), MAC R_AX_BFMER_CTRL_0
-     (0xCD78 = 0x0f0d1004), R_AX_CSI_BUFFER_INDEX (0xCD2C + 4*idx), and
-     R_AX_RXD_ZLD_EN (0xCE30 BIT(0)).
+   - Programs OEM-verified BFER RF LUT entries on both RTL8852C and RTL8192XB
+     (!rtw89_is_rtl8852c_mac), MAC R_AX_BFMER_CTRL_0 (0xCD78 = 0x0f0d1004),
+     R_AX_CSI_BUFFER_INDEX (0xCD2C + 4*idx), and R_AX_RXD_ZLD_EN (0xCE30 BIT(0)).
    - Sends OEM-verified 392-byte H2C_CAT_MAC/H2C_CL_MAC_SOUND(0x0b)/
      H2C_FUNC_MAC_SET_SND_PARA(0x0d) periodic F2P sounding commands for up to
      4 concurrent SU BFEE STAs, with clean tear-down on STA disassoc, radio
-     stop, and SER L2 recovery.
+     stop, and SER L2 recovery, plus CSA/BW pause/resume/refresh helpers around
+     rtw89_set_channel(), rtw89_chip_rfk_channel(), post_channel_switch(), and
+     STA BW/NSS updates.
    - Exposes live SU-BFER state and HW R_AX_SND_STS_BASE (0xCD00) status in
      debugfs (rtw89/su_bfer).
 
@@ -27,7 +29,26 @@ Add two AP-mode features for RTL8852C and RTL8192XB when running AP firmware:
      and exposes thermal + active TX duty % in debugfs (rtw89/thermal and
      rtw89/phy_info).
 
+3. Per-STA near-field TX power control (ap_sta_tpc=Y, ap_sta_tpc_160m=N):
+   - Uses OEM-verified R_AX_PWR_MACID_LMT_EN (0xD20C BIT(29)) and per-MACID
+     R_AX_PWR_MACID_LMT_TABLE0 (0xD36C + 4*macid) with 3 dB hysteresis
+     (-32/-26/-20 dBm -> 18/15/11 dBm caps), NHM noisy-air guard (nhm_ratio >= 50),
+     regulatory/band TX power clamping, disconnect/stop cleanup, and debugfs
+     readback (rtw89/sta_tpc).
+
+4. AP HE Spatial Reuse (BSS_CHANGED_HE_OBSS_PD, ap_spatial_reuse, default true)
+   and BSS Color Collision support:
+   - Advertises NL80211_EXT_FEATURE_BSS_COLOR for AP firmware radios.
+   - Updates port BSS color + BSSID CAM + H2C CAM on runtime BSS_CHANGED_HE_BSS_COLOR.
+   - Clears B_AX_A_BCN_CHK_EN (preserving B_AX_A_A1_MATCH) when HE AP BSS color
+     is active so neighbor AP beacons reach mac80211's collision detector.
+   - Programs OEM-verified SR registers (0xCE4A, 0xCE4B, 0xCE4C, 0xCE50-0xCE5C,
+     0xCA00 BIT(5), 0xD23C, BB 0x0620[13:8], and 8852C 0xC33C) and exposes live
+     HW readback in debugfs (rtw89/spatial_reuse).
+
 ---
+diff --git a/drivers/net/wireless/realtek/rtw89/core.c b/drivers/net/wireless/realtek/rtw89/core.c
+index e0ce4ce..4c17b7f 100644
 --- a/drivers/net/wireless/realtek/rtw89/core.c
 +++ b/drivers/net/wireless/realtek/rtw89/core.c
 @@ -1,7 +1,9 @@
@@ -40,7 +61,7 @@ Add two AP-mode features for RTL8852C and RTL8192XB when running AP firmware:
  #include <linux/sort.h>
  #include <linux/udp.h>
  
-@@ -26,6 +28,10 @@
+@@ -26,6 +28,22 @@ static bool rtw89_disable_ps_mode;
  module_param_named(disable_ps_mode, rtw89_disable_ps_mode, bool, 0644);
  MODULE_PARM_DESC(disable_ps_mode, "Set Y to disable low power mode");
  
@@ -48,20 +69,75 @@ Add two AP-mode features for RTL8852C and RTL8192XB when running AP firmware:
 +module_param_named(ap_su_bfer, rtw89_ap_su_bfer, bool, 0644);
 +MODULE_PARM_DESC(ap_su_bfer, "Set Y to enable 2x2 VHT/HE SU-Beamformer and AP FW sounding");
 +
++bool rtw89_ap_sta_tpc = true;
++module_param_named(ap_sta_tpc, rtw89_ap_sta_tpc, bool, 0644);
++MODULE_PARM_DESC(ap_sta_tpc, "Set Y to enable per-STA near-field TX power control in AP mode");
++
++bool rtw89_ap_sta_tpc_160m;
++module_param_named(ap_sta_tpc_160m, rtw89_ap_sta_tpc_160m, bool, 0644);
++MODULE_PARM_DESC(ap_sta_tpc_160m, "Set Y to allow per-STA TPC on 160MHz channels (default N; AP FW manages 8852C 160M)");
++
++bool rtw89_ap_spatial_reuse = true;
++module_param_named(ap_spatial_reuse, rtw89_ap_spatial_reuse, bool, 0644);
++MODULE_PARM_DESC(ap_spatial_reuse, "Set Y to enable AP HE Spatial Reuse (OBSS PD)");
++
  #define RTW89_DEF_CHAN(_freq, _hw_val, _flags, _band)	\
  	{ .center_freq = _freq, .hw_value = _hw_val, .flags = _flags, .band = _band, }
  #define RTW89_DEF_CHAN_2G(_freq, _hw_val)	\
-@@ -6470,6 +6476,9 @@
+@@ -587,6 +605,8 @@ void rtw89_chip_rfk_channel(struct rtw89_dev *rtwdev,
+ 	    !mon && !rtw89_entity_check_hw(rtwdev, rtwvif_link->phy_idx))
+ 		prehdl_link = true;
+ 
++	rtw89_mac_bf_bfer_pause(rtwdev, true);
++
+ 	if (prehdl_link) {
+ 		rtw89_entity_force_hw(rtwdev, rtwvif_link->phy_idx);
+ 		rtw89_set_channel(rtwdev);
+@@ -599,6 +619,8 @@ void rtw89_chip_rfk_channel(struct rtw89_dev *rtwdev,
+ 		rtw89_entity_force_hw(rtwdev, RTW89_PHY_NUM);
+ 		rtw89_set_channel(rtwdev);
+ 	}
++
++	rtw89_mac_bf_bfer_pause(rtwdev, false);
+ }
+ 
+ static void rtw89_chip_rfk_channel_for_pure_mon_vif(struct rtw89_dev *rtwdev,
+@@ -666,12 +688,14 @@ int rtw89_set_channel(struct rtw89_dev *rtwdev)
+ 	pause_wfo = test_bit(RTW89_FLAG_RUNNING, rtwdev->flags);
+ 	if (pause_wfo)
+ 		rtw89_wfo_chan_switch_pause(rtwdev, true);
++	rtw89_mac_bf_bfer_pause(rtwdev, true);
+ 
+ 	__rtw89_set_channel(rtwdev, conf.chans[0], RTW89_MAC_0, RTW89_PHY_0);
+ 
+ 	if (rtwdev->chip->chip_gen != RTW89_CHIP_AX)
+ 		__rtw89_set_channel(rtwdev, conf.chans[1], RTW89_MAC_1, RTW89_PHY_1);
+ 
++	rtw89_mac_bf_bfer_pause(rtwdev, false);
+ 	if (pause_wfo)
+ 		rtw89_wfo_chan_switch_pause(rtwdev, false);
+ 
+@@ -6017,6 +6041,7 @@ static void rtw89_track_work(struct wiphy *wiphy, struct wiphy_work *work)
+ 	rtw89_phy_stat_track(rtwdev);
+ 	rtw89_phy_env_monitor_track(rtwdev);
+ 	rtw89_phy_dig(rtwdev);
++	rtw89_phy_sta_tpc_track(rtwdev);
+ 	rtw89_core_rfk_track(rtwdev);
+ 	rtw89_phy_ra_update(rtwdev);
+ 	rtw89_phy_cfo_track(rtwdev);
+@@ -6476,6 +6501,11 @@ int rtw89_core_sta_link_remove(struct rtw89_dev *rtwdev,
  			rtw89_mac_set_tx_retry_limit(rtwdev, rtwsta_link, false,
  						     rtwsta_link->tx_retry);
  	} else if (vif->type == NL80211_IFTYPE_AP || sta->tdls) {
-+		if (vif->type == NL80211_IFTYPE_AP)
++		if (vif->type == NL80211_IFTYPE_AP) {
 +			rtw89_mac_bf_bfer_disassoc(rtwdev, rtwvif_link, rtwsta_link);
++			rtw89_phy_sta_tpc_clear_sta(rtwdev, rtwvif_link, rtwsta_link);
++		}
 +
  		ret = rtw89_fw_h2c_role_maintain(rtwdev, rtwvif_link, rtwsta_link,
  						 RTW89_ROLE_REMOVE);
  		if (ret) {
-@@ -6604,6 +6613,9 @@
+@@ -6610,6 +6640,9 @@ static void rtw89_init_vht_cap(struct rtw89_dev *rtwdev,
  	vht_cap->cap |= IEEE80211_VHT_CAP_MU_BEAMFORMEE_CAPABLE |
  			IEEE80211_VHT_CAP_SU_BEAMFORMEE_CAPABLE;
  	vht_cap->cap |= sts_cap << IEEE80211_VHT_CAP_BEAMFORMEE_STS_SHIFT;
@@ -71,7 +147,7 @@ Add two AP-mode features for RTL8852C and RTL8192XB when running AP firmware:
  	if (chip->support_bandwidths & BIT(NL80211_CHAN_WIDTH_160))
  		vht_cap->cap |= IEEE80211_VHT_CAP_SUPP_CHAN_WIDTH_160MHZ |
  				IEEE80211_VHT_CAP_SHORT_GI_160;
-@@ -6686,6 +6698,14 @@
+@@ -6692,6 +6725,14 @@ static void rtw89_init_he_cap(struct rtw89_dev *rtwdev,
  	phy_cap_info[5] = no_ng16 ? 0 :
  			  IEEE80211_HE_PHY_CAP5_NG16_SU_FEEDBACK |
  			  IEEE80211_HE_PHY_CAP5_NG16_MU_FEEDBACK;
@@ -86,7 +162,7 @@ Add two AP-mode features for RTL8852C and RTL8192XB when running AP firmware:
  	phy_cap_info[6] = IEEE80211_HE_PHY_CAP6_CODEBOOK_SIZE_42_SU |
  			  IEEE80211_HE_PHY_CAP6_CODEBOOK_SIZE_75_MU |
  			  IEEE80211_HE_PHY_CAP6_TRIG_SU_BEAMFORMING_FB |
-@@ -7165,6 +7185,8 @@
+@@ -7171,6 +7212,8 @@ int rtw89_core_start(struct rtw89_dev *rtwdev)
  	rtw89_phy_init_bb_reg(rtwdev);
  	rtw89_chip_bb_postinit(rtwdev);
  	rtw89_phy_init_rf_reg(rtwdev, false);
@@ -95,16 +171,41 @@ Add two AP-mode features for RTL8852C and RTL8192XB when running AP firmware:
  
  	rtw89_btc_ntfy_init(rtwdev, BTC_MODE_NORMAL);
  
-@@ -7212,6 +7234,8 @@
+@@ -7218,6 +7261,10 @@ void rtw89_core_stop(struct rtw89_dev *rtwdev)
  	if (!test_bit(RTW89_FLAG_RUNNING, rtwdev->flags))
  		return;
  
 +	rtw89_mac_bf_bfer_stop(rtwdev);
++	rtw89_phy_sta_tpc_stop(rtwdev);
++	rtw89_mac_sr_reset(rtwdev);
 +	rtw89_phy_thermal_protect_reset(rtwdev);
  	rtw89_tas_fw_timer_enable(rtwdev, false);
  	rtw89_btc_ntfy_radio_state(rtwdev, BTC_RFCTRL_WL_OFF);
  	rtw89_ap_led_off(rtwdev);
-@@ -8257,6 +8281,70 @@
+@@ -7509,6 +7556,8 @@ int rtw89_core_init(struct rtw89_dev *rtwdev)
+ 
+ 	wiphy_work_init(&rtwdev->c2h_work, rtw89_fw_c2h_work);
+ 	wiphy_work_init(&rtwdev->ips_work, rtw89_ips_work);
++	wiphy_work_init(&rtwdev->su_bfer.refresh_work,
++			rtw89_mac_bf_bfer_refresh_work);
+ 	wiphy_work_init(&rtwdev->cancel_6ghz_probe_work, rtw89_cancel_6ghz_probe_work);
+ 	INIT_WORK(&rtwdev->load_firmware_work, rtw89_load_firmware_work);
+ 
+@@ -8072,9 +8121,12 @@ static int rtw89_core_register_hw(struct rtw89_dev *rtwdev)
+ 		wiphy_ext_feature_set(hw->wiphy,
+ 				      NL80211_EXT_FEATURE_AIRTIME_FAIRNESS);
+ 	}
+-	if (rtw89_is_ap_fw(rtwdev))
++	if (rtw89_is_ap_fw(rtwdev)) {
+ 		wiphy_ext_feature_set(hw->wiphy,
+ 				      NL80211_EXT_FEATURE_DFS_OFFLOAD);
++		wiphy_ext_feature_set(hw->wiphy,
++				      NL80211_EXT_FEATURE_BSS_COLOR);
++	}
+ 
+ 	ret = rtw89_core_set_supported_band(rtwdev);
+ 	if (ret) {
+@@ -8263,6 +8315,113 @@ static inline void rtw89_ap_led_register(struct rtw89_dev *rtwdev) {}
  static inline void rtw89_ap_led_unregister(struct rtw89_dev *rtwdev) {}
  #endif
  
@@ -149,6 +250,46 @@ Add two AP-mode features for RTL8852C and RTL8192XB when running AP firmware:
 +}
 +DEFINE_SHOW_ATTRIBUTE(rtw89_ap_thermal);
 +
++static int rtw89_ap_sta_tpc_show(struct seq_file *m, void *v)
++{
++	struct rtw89_dev *rtwdev = m->private;
++	char *buf;
++	ssize_t len;
++
++	buf = kmalloc(2048, GFP_KERNEL);
++	if (!buf)
++		return -ENOMEM;
++
++	wiphy_lock(rtwdev->hw->wiphy);
++	len = rtw89_phy_sta_tpc_dump(rtwdev, buf, 2048);
++	wiphy_unlock(rtwdev->hw->wiphy);
++
++	seq_write(m, buf, len);
++	kfree(buf);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(rtw89_ap_sta_tpc);
++
++static int rtw89_ap_spatial_reuse_show(struct seq_file *m, void *v)
++{
++	struct rtw89_dev *rtwdev = m->private;
++	char *buf;
++	ssize_t len;
++
++	buf = kmalloc(2048, GFP_KERNEL);
++	if (!buf)
++		return -ENOMEM;
++
++	wiphy_lock(rtwdev->hw->wiphy);
++	len = rtw89_mac_sr_dump(rtwdev, buf, 2048);
++	wiphy_unlock(rtwdev->hw->wiphy);
++
++	seq_write(m, buf, len);
++	kfree(buf);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(rtw89_ap_spatial_reuse);
++
 +static void rtw89_ap_debugfs_init(struct rtw89_dev *rtwdev)
 +{
 +	struct dentry *dir;
@@ -160,6 +301,9 @@ Add two AP-mode features for RTL8852C and RTL8192XB when running AP firmware:
 +	rtwdev->ap_debugfs_dir = dir;
 +	debugfs_create_file("su_bfer", 0444, dir, rtwdev, &rtw89_ap_su_bfer_fops);
 +	debugfs_create_file("thermal", 0444, dir, rtwdev, &rtw89_ap_thermal_fops);
++	debugfs_create_file("sta_tpc", 0444, dir, rtwdev, &rtw89_ap_sta_tpc_fops);
++	debugfs_create_file("spatial_reuse", 0444, dir, rtwdev,
++			    &rtw89_ap_spatial_reuse_fops);
 +}
 +
 +static void rtw89_ap_debugfs_exit(struct rtw89_dev *rtwdev)
@@ -175,7 +319,7 @@ Add two AP-mode features for RTL8852C and RTL8192XB when running AP firmware:
  int rtw89_core_register(struct rtw89_dev *rtwdev)
  {
  	int ret;
-@@ -8269,6 +8357,7 @@
+@@ -8275,6 +8434,7 @@ int rtw89_core_register(struct rtw89_dev *rtwdev)
  
  	rtw89_phy_dm_init_data(rtwdev);
  	rtw89_debugfs_init(rtwdev);
@@ -183,7 +327,7 @@ Add two AP-mode features for RTL8852C and RTL8192XB when running AP firmware:
  	rtw89_wfo_debugfs_init(rtwdev, rtwdev->hw->wiphy->debugfsdir);
  	rtw89_ap_led_register(rtwdev);
  
-@@ -8279,6 +8368,7 @@
+@@ -8285,6 +8445,7 @@ EXPORT_SYMBOL(rtw89_core_register);
  void rtw89_core_unregister(struct rtw89_dev *rtwdev)
  {
  	rtw89_ap_led_unregister(rtwdev);
@@ -191,9 +335,22 @@ Add two AP-mode features for RTL8852C and RTL8192XB when running AP firmware:
  	rtw89_core_unregister_hw(rtwdev);
  
  	rtw89_debugfs_deinit(rtwdev);
+diff --git a/drivers/net/wireless/realtek/rtw89/core.h b/drivers/net/wireless/realtek/rtw89/core.h
+index 94c57b3..1cd197b 100644
 --- a/drivers/net/wireless/realtek/rtw89/core.h
 +++ b/drivers/net/wireless/realtek/rtw89/core.h
-@@ -6487,6 +6487,32 @@
+@@ -3623,6 +3623,10 @@ struct rtw89_sta_link {
+ 	u32 ampdu_max_time:4;
+ 	bool cctl_tx_retry_limit;
+ 	u32 data_tx_cnt_lmt:6;
++
++	u8 tpc_lv;
++	s8 tpc_cap_dbm;
++	s8 tpc_last_rssi;
+ };
+ 
+ #define RTW89_EFUSE_SN_LEN 5
+@@ -6489,6 +6493,50 @@ struct rtw89_io_ops {
  
  struct rtw89_factory_cal;
  
@@ -214,23 +371,43 @@ Add two AP-mode features for RTL8852C and RTL8192XB when running AP firmware:
 +	u16 aid;
 +	u16 csi_buf_idx;
 +	u8 addr[ETH_ALEN];
++	u8 ta[ETH_ALEN];
 +};
 +
 +struct rtw89_su_bfer_info {
 +	bool hw_inited;
 +	u8 active_cnt;
++	u8 pause_cnt;
 +	u8 dialog_token;
++	struct wiphy_work refresh_work;
 +	struct rtw89_su_bfer_slot slots[RTW89_AP_SU_BFER_MAX_SLOTS];
++};
++
++struct rtw89_ap_sr_info {
++	bool enabled;
++	bool val15_allowed;
++	bool orig_bb_0620_valid;
++	u8 orig_bb_0620;
++	u8 mac_idx;
++	u8 phy_idx;
++	s8 non_srg_min_dbm;
++	s8 non_srg_max_dbm;
++	s8 srg_min_dbm;
++	s8 srg_max_dbm;
++	u32 srg_bsscolor_bmap[2];
++	u32 srg_partbsid_bmap[2];
 +};
 +
  struct rtw89_dev {
  	struct ieee80211_hw *hw;
  	struct device *dev;
-@@ -6646,6 +6672,11 @@
+@@ -6648,6 +6696,13 @@ struct rtw89_dev {
  
  	struct rtw89_wfo *wfo;
  
 +	struct rtw89_su_bfer_info su_bfer;
++	struct rtw89_ap_sr_info ap_sr;
++	bool sta_tpc_master_en;
 +#if defined(CONFIG_DEBUG_FS) && !defined(CPTCFG_RTW89_DEBUGFS)
 +	struct dentry *ap_debugfs_dir;
 +#endif
@@ -238,11 +415,14 @@ Add two AP-mode features for RTL8852C and RTL8192XB when running AP firmware:
  	/* HCI related data, keep last */
  	u8 priv[] __aligned(sizeof(void *));
  };
-@@ -8140,6 +8171,22 @@
+@@ -8142,6 +8197,39 @@ static inline bool rtw89_is_ap_fw(struct rtw89_dev *rtwdev)
  	return rtwdev->variant && rtwdev->variant->ap_fw;
  }
  
 +extern bool rtw89_ap_su_bfer;
++extern bool rtw89_ap_sta_tpc;
++extern bool rtw89_ap_sta_tpc_160m;
++extern bool rtw89_ap_spatial_reuse;
 +
 +static inline bool rtw89_ap_su_bfer_supported(struct rtw89_dev *rtwdev)
 +{
@@ -258,21 +438,39 @@ Add two AP-mode features for RTL8852C and RTL8192XB when running AP firmware:
 +	       rtw89_is_rtl8852c_mac(rtwdev);
 +}
 +
++static inline bool rtw89_ap_sta_tpc_supported(struct rtw89_dev *rtwdev)
++{
++	return rtw89_ap_sta_tpc &&
++	       rtw89_is_ap_fw(rtwdev) &&
++	       rtw89_is_rtl8852c_mac(rtwdev);
++}
++
++static inline bool rtw89_ap_spatial_reuse_supported(struct rtw89_dev *rtwdev)
++{
++	return rtw89_ap_spatial_reuse &&
++	       rtw89_is_ap_fw(rtwdev) &&
++	       rtw89_is_rtl8852c_mac(rtwdev);
++}
++
  static inline bool rtw89_ap_fw_use_byr_txpwr(struct rtw89_dev *rtwdev)
  {
  	return rtw89_is_ap_fw(rtwdev) &&
+diff --git a/drivers/net/wireless/realtek/rtw89/debug.c b/drivers/net/wireless/realtek/rtw89/debug.c
+index 20b8ae7..b221db7 100644
 --- a/drivers/net/wireless/realtek/rtw89/debug.c
 +++ b/drivers/net/wireless/realtek/rtw89/debug.c
-@@ -94,6 +94,8 @@
+@@ -94,6 +94,10 @@ struct rtw89_debugfs {
  	struct rtw89_debugfs_priv diag_mac;
  	struct rtw89_debugfs_priv diag_bb;
  	struct rtw89_debugfs_priv monitor_opts;
 +	struct rtw89_debugfs_priv su_bfer;
 +	struct rtw89_debugfs_priv thermal;
++	struct rtw89_debugfs_priv sta_tpc;
++	struct rtw89_debugfs_priv spatial_reuse;
  };
  
  struct rtw89_debugfs_iter_data {
-@@ -4185,8 +4187,8 @@
+@@ -4185,8 +4189,8 @@ static ssize_t rtw89_debug_priv_phy_info_get(struct rtw89_dev *rtwdev,
  		       stats->tx_throughput, stats->tx_throughput_raw,
  		       stats->tx_tfc_lv);
  	if (hal->thermal_prot_lv)
@@ -283,7 +481,7 @@ Add two AP-mode features for RTL8852C and RTL8192XB when running AP firmware:
  	p += scnprintf(p, end - p, "), RX: %u [%u] Mbps (lv: %d)\n",
  		       stats->rx_throughput, stats->rx_throughput_raw,
  		       stats->rx_tfc_lv);
-@@ -5477,6 +5479,22 @@
+@@ -5477,6 +5481,38 @@ rtw89_debug_priv_monitor_opts_set(struct rtw89_dev *rtwdev,
  #define RSIZE_128K .rsize = 0x20000
  #define RSIZE_1M .rsize = 0x100000
  #define RLOCK .rlock = 1
@@ -303,30 +501,52 @@ Add two AP-mode features for RTL8852C and RTL8192XB when running AP firmware:
 +	return rtw89_phy_thermal_dump(rtwdev, buf, bufsz);
 +}
 +
++static ssize_t
++rtw89_debug_priv_sta_tpc_get(struct rtw89_dev *rtwdev,
++			     struct rtw89_debugfs_priv *debugfs_priv,
++			     char *buf, size_t bufsz)
++{
++	return rtw89_phy_sta_tpc_dump(rtwdev, buf, bufsz);
++}
++
++static ssize_t
++rtw89_debug_priv_spatial_reuse_get(struct rtw89_dev *rtwdev,
++				   struct rtw89_debugfs_priv *debugfs_priv,
++				   char *buf, size_t bufsz)
++{
++	return rtw89_mac_sr_dump(rtwdev, buf, bufsz);
++}
++
  #define WLOCK .wlock = 1
  #define RWLOCK RLOCK, WLOCK
  
-@@ -5507,6 +5525,8 @@
+@@ -5507,6 +5543,10 @@ static const struct rtw89_debugfs rtw89_debugfs_templ = {
  	.diag_mac = rtw89_debug_priv_get(diag_mac, RSIZE_16K, RLOCK),
  	.diag_bb = rtw89_debug_priv_get(diag_bb, RSIZE_8K, RLOCK),
  	.monitor_opts = rtw89_debug_priv_set_and_get(monitor_opts, RWLOCK),
 +	.su_bfer = rtw89_debug_priv_get(su_bfer, RLOCK),
 +	.thermal = rtw89_debug_priv_get(thermal, RLOCK),
++	.sta_tpc = rtw89_debug_priv_get(sta_tpc, RLOCK),
++	.spatial_reuse = rtw89_debug_priv_get(spatial_reuse, RLOCK),
  };
  
  #define rtw89_debugfs_add(name, mode, fopname, parent)				\
-@@ -5564,6 +5584,8 @@
+@@ -5564,6 +5604,10 @@ void rtw89_debugfs_add_sec2(struct rtw89_dev *rtwdev, struct dentry *debugfs_top
  	rtw89_debugfs_add_r(diag_mac);
  	rtw89_debugfs_add_r(diag_bb);
  	rtw89_debugfs_add_rw(monitor_opts);
 +	rtw89_debugfs_add_r(su_bfer);
 +	rtw89_debugfs_add_r(thermal);
++	rtw89_debugfs_add_r(sta_tpc);
++	rtw89_debugfs_add_r(spatial_reuse);
  }
  
  void rtw89_debugfs_init(struct rtw89_dev *rtwdev)
+diff --git a/drivers/net/wireless/realtek/rtw89/fw.c b/drivers/net/wireless/realtek/rtw89/fw.c
+index 555e012..c0f89f8 100644
 --- a/drivers/net/wireless/realtek/rtw89/fw.c
 +++ b/drivers/net/wireless/realtek/rtw89/fw.c
-@@ -5362,7 +5362,7 @@
+@@ -5362,7 +5362,7 @@ fail:
  	return ret;
  }
  
@@ -335,7 +555,7 @@ Add two AP-mode features for RTL8852C and RTL8192XB when running AP firmware:
  {
  	struct rtw89_h2c_tx_duty *h2c;
  	u32 len = sizeof(*h2c);
-@@ -5379,12 +5379,10 @@
+@@ -5379,12 +5379,10 @@ int rtw89_fw_h2c_tx_duty(struct rtw89_dev *rtwdev, u8 lv)
  	skb_put(skb, len);
  	h2c = (struct rtw89_h2c_tx_duty *)skb->data;
  
@@ -350,7 +570,7 @@ Add two AP-mode features for RTL8852C and RTL8192XB when running AP firmware:
  		pause = 100 - active;
  
  		h2c->w0 = le32_encode_bits(pause, RTW89_H2C_TX_DUTY_W0_PAUSE_INTVL_MASK) |
-@@ -5408,6 +5406,56 @@
+@@ -5408,6 +5406,56 @@ fail:
  	return ret;
  }
  
@@ -407,9 +627,11 @@ Add two AP-mode features for RTL8852C and RTL8192XB when running AP firmware:
  int rtw89_fw_h2c_set_bcn_fltr_cfg(struct rtw89_dev *rtwdev,
  				  struct rtw89_vif_link *rtwvif_link,
  				  bool connect)
+diff --git a/drivers/net/wireless/realtek/rtw89/fw.h b/drivers/net/wireless/realtek/rtw89/fw.h
+index 52e75d9..8f87878 100644
 --- a/drivers/net/wireless/realtek/rtw89/fw.h
 +++ b/drivers/net/wireless/realtek/rtw89/fw.h
-@@ -4263,6 +4263,69 @@
+@@ -4263,6 +4263,69 @@ struct rtw89_h2c_tx_duty {
  #define RTW89_H2C_TX_DUTY_W0_TX_INTVL_MASK GENMASK(31, 16)
  #define RTW89_H2C_TX_DUTY_W1_STOP BIT(0)
  
@@ -479,7 +701,7 @@ Add two AP-mode features for RTL8852C and RTL8192XB when running AP firmware:
  struct rtw89_h2c_bcnfltr {
  	__le32 w0;
  } __packed;
-@@ -4734,6 +4797,10 @@
+@@ -4734,6 +4797,10 @@ enum rtw89_fw_ofld_h2c_func {
  #define H2C_CL_MAC_SEC_CAM		0xa
  #define H2C_FUNC_MAC_SEC_UPD		0x1
  
@@ -490,7 +712,7 @@ Add two AP-mode features for RTL8852C and RTL8192XB when running AP firmware:
  /* CLASS 12 - BA CAM */
  #define H2C_CL_BA_CAM			0xc
  #define H2C_FUNC_MAC_BA_CAM		0x0
-@@ -5382,7 +5449,10 @@
+@@ -5382,7 +5449,10 @@ int rtw89_fw_h2c_macid_pause(struct rtw89_dev *rtwdev, u8 sh, u8 grp,
  int rtw89_fw_h2c_set_edca(struct rtw89_dev *rtwdev, struct rtw89_vif_link *rtwvif_link,
  			  u8 ac, u32 val);
  int rtw89_fw_h2c_set_ofld_cfg(struct rtw89_dev *rtwdev);
@@ -501,9 +723,31 @@ Add two AP-mode features for RTL8852C and RTL8192XB when running AP firmware:
  int rtw89_fw_h2c_set_bcn_fltr_cfg(struct rtw89_dev *rtwdev,
  				  struct rtw89_vif_link *rtwvif_link,
  				  bool connect);
+diff --git a/drivers/net/wireless/realtek/rtw89/mac.c b/drivers/net/wireless/realtek/rtw89/mac.c
+index 71fa4e7..5ebd56c 100644
 --- a/drivers/net/wireless/realtek/rtw89/mac.c
 +++ b/drivers/net/wireless/realtek/rtw89/mac.c
-@@ -6938,13 +6938,522 @@
+@@ -2,6 +2,8 @@
+ /* Copyright(c) 2019-2020  Realtek Corporation
+  */
+ 
++#include <linux/unaligned.h>
++
+ #include "cam.h"
+ #include "chan.h"
+ #include "debug.h"
+@@ -4924,8 +4926,8 @@ static void rtw89_mac_port_cfg_tbtt_agg(struct rtw89_dev *rtwdev,
+ 				B_AX_TBTT_AGG_NUM_MASK, TBTT_AGG_DEF);
+ }
+ 
+-static void rtw89_mac_port_cfg_bss_color(struct rtw89_dev *rtwdev,
+-					 struct rtw89_vif_link *rtwvif_link)
++void rtw89_mac_port_cfg_bss_color(struct rtw89_dev *rtwdev,
++				  struct rtw89_vif_link *rtwvif_link)
+ {
+ 	const struct rtw89_mac_gen_def *mac = rtwdev->chip->mac_def;
+ 	const struct rtw89_port_reg *p = mac->port_base;
+@@ -6938,13 +6940,1033 @@ static int rtw89_mac_csi_rrsc_ax(struct rtw89_dev *rtwdev,
  	return 0;
  }
  
@@ -560,7 +804,7 @@ Add two AP-mode features for RTL8852C and RTL8192XB when running AP firmware:
 +	};
 +	int i;
 +
-+	if (rtwdev->chip->chip_id != RTL8852C)
++	if (!rtw89_is_rtl8852c_mac(rtwdev))
 +		return;
 +
 +	rtw89_write_rf(rtwdev, RF_PATH_A, RR_LUTWE, BIT(19), 0x1);
@@ -655,7 +899,7 @@ Add two AP-mode features for RTL8852C and RTL8192XB when running AP firmware:
 +	u32 ndp_d1, ndp_d2;
 +	int ret;
 +
-+	para = kzalloc(sizeof(*para), GFP_KERNEL);
++	para = kzalloc(sizeof(*para), GFP_ATOMIC);
 +	if (!para)
 +		return -ENOMEM;
 +
@@ -836,6 +1080,7 @@ Add two AP-mode features for RTL8852C and RTL8192XB when running AP firmware:
 +	slot->aid = aid;
 +	slot->csi_buf_idx = rtw89_mac_bf_csi_buf_idx(slot_idx, bw);
 +	ether_addr_copy(slot->addr, sta_addr);
++	ether_addr_copy(slot->ta, vif->addr);
 +
 +	ret = rtw89_mac_bf_set_csi_buf_idx_ax(rtwdev, mac_idx, slot->mac_id,
 +					      slot->txbf_idx, slot->csi_buf_idx);
@@ -847,6 +1092,14 @@ Add two AP-mode features for RTL8852C and RTL8192XB when running AP firmware:
 +
 +	if (!was_active && bfer->active_cnt == 0)
 +		rtw89_mac_bf_set_rxd_zld_en_ax(rtwdev, mac_idx, true);
++
++	if (bfer->pause_cnt > 0) {
++		slot->active = true;
++		slot->sounding_running = false;
++		if (!was_active)
++			bfer->active_cnt++;
++		return;
++	}
 +
 +	token = (++bfer->dialog_token) & 0x3f;
 +	if (!token)
@@ -929,6 +1182,8 @@ Add two AP-mode features for RTL8852C and RTL8192XB when running AP firmware:
 +	u8 zld_cleared_mask = 0;
 +	int i;
 +
++	wiphy_work_cancel(rtwdev->hw->wiphy, &bfer->refresh_work);
++
 +	for (i = 0; i < RTW89_AP_SU_BFER_MAX_SLOTS; i++) {
 +		struct rtw89_su_bfer_slot *slot = &bfer->slots[i];
 +
@@ -953,7 +1208,507 @@ Add two AP-mode features for RTL8852C and RTL8192XB when running AP firmware:
 +	}
 +
 +	bfer->active_cnt = 0;
++	bfer->pause_cnt = 0;
 +	bfer->hw_inited = false;
++}
++
++void rtw89_mac_bf_bfer_pause(struct rtw89_dev *rtwdev, bool pause)
++{
++	struct rtw89_su_bfer_info *bfer = &rtwdev->su_bfer;
++	bool fw_ok = test_bit(RTW89_FLAG_RUNNING, rtwdev->flags) &&
++		     test_bit(RTW89_FLAG_FW_RDY, rtwdev->flags) &&
++		     !test_bit(RTW89_FLAG_SER_HANDLING, rtwdev->flags);
++	u8 hw_inited_mask = 0;
++	int i;
++
++	if (pause) {
++		bfer->pause_cnt++;
++		if (bfer->pause_cnt != 1 || !bfer->active_cnt || !fw_ok)
++			return;
++
++		for (i = 0; i < RTW89_AP_SU_BFER_MAX_SLOTS; i++) {
++			struct rtw89_su_bfer_slot *slot = &bfer->slots[i];
++
++			if (!slot->active || !slot->sounding_running)
++				continue;
++
++			rtw89_mac_bf_send_su_snd(rtwdev, slot, NULL, 0, false);
++			slot->sounding_running = false;
++		}
++		return;
++	}
++
++	if (!bfer->pause_cnt)
++		return;
++
++	bfer->pause_cnt--;
++	if (bfer->pause_cnt || !bfer->active_cnt || !fw_ok ||
++	    !rtw89_ap_su_bfer_supported(rtwdev))
++		return;
++
++	for (i = 0; i < RTW89_AP_SU_BFER_MAX_SLOTS; i++) {
++		struct rtw89_su_bfer_slot *slot = &bfer->slots[i];
++		u8 token;
++		int ret;
++
++		if (!slot->active || slot->sounding_running)
++			continue;
++
++		if (!(hw_inited_mask & BIT(slot->mac_idx))) {
++			if (rtw89_mac_bf_bfer_hw_init_ax(rtwdev, slot->mac_idx))
++				continue;
++			rtw89_mac_bf_set_rxd_zld_en_ax(rtwdev, slot->mac_idx,
++						       true);
++			hw_inited_mask |= BIT(slot->mac_idx);
++		}
++
++		ret = rtw89_mac_bf_set_csi_buf_idx_ax(rtwdev, slot->mac_idx,
++						      slot->mac_id,
++						      slot->txbf_idx,
++						      slot->csi_buf_idx);
++		if (ret)
++			continue;
++
++		token = (++bfer->dialog_token) & 0x3f;
++		if (!token)
++			token = (++bfer->dialog_token) & 0x3f;
++
++		ret = rtw89_mac_bf_send_su_snd(rtwdev, slot, slot->ta, token,
++					       true);
++		if (!ret)
++			slot->sounding_running = true;
++	}
++}
++
++static void __rtw89_mac_bf_bfer_update_sta(struct rtw89_dev *rtwdev,
++					   struct rtw89_sta_link *rtwsta_link,
++					   bool force)
++{
++	struct rtw89_vif_link *rtwvif_link = rtwsta_link->rtwvif_link;
++	struct ieee80211_vif *vif = rtwvif_link_to_vif(rtwvif_link);
++	const struct rtw89_chan *chan = rtw89_chan_get(rtwdev,
++						       rtwvif_link->chanctx_idx);
++	struct rtw89_su_bfer_info *bfer = &rtwdev->su_bfer;
++	struct rtw89_su_bfer_slot *slot = NULL;
++	struct ieee80211_link_sta *link_sta;
++	bool fw_ok = test_bit(RTW89_FLAG_RUNNING, rtwdev->flags) &&
++		     test_bit(RTW89_FLAG_FW_RDY, rtwdev->flags) &&
++		     !test_bit(RTW89_FLAG_SER_HANDLING, rtwdev->flags);
++	u8 sta_bw = RTW89_CHANNEL_WIDTH_20;
++	u8 rx_nss = 1, bw, nc, token;
++	u16 csi_buf_idx;
++	int i, slot_idx = -1, ret;
++
++	if (vif->type != NL80211_IFTYPE_AP || !bfer->active_cnt || !fw_ok ||
++	    !rtw89_ap_su_bfer_supported(rtwdev))
++		return;
++
++	for (i = 0; i < RTW89_AP_SU_BFER_MAX_SLOTS; i++) {
++		if (bfer->slots[i].active &&
++		    bfer->slots[i].mac_id == rtwsta_link->mac_id) {
++			slot = &bfer->slots[i];
++			slot_idx = i;
++			break;
++		}
++	}
++
++	if (!slot)
++		return;
++
++	rcu_read_lock();
++	link_sta = rtw89_sta_rcu_dereference_link(rtwsta_link, false);
++	if (link_sta) {
++		sta_bw = link_sta->bandwidth;
++		rx_nss = max_t(u8, link_sta->rx_nss, 1);
++	}
++	rcu_read_unlock();
++
++	bw = min_t(u8, min_t(u8, chan->band_width, sta_bw),
++		   RTW89_CHANNEL_WIDTH_160);
++	nc = min_t(u8, min_t(u8, rx_nss, rtwdev->hal.tx_nss), 2) - 1;
++	csi_buf_idx = rtw89_mac_bf_csi_buf_idx(slot_idx, bw);
++
++	if (!force && slot->bw == bw && slot->nc == nc &&
++	    slot->csi_buf_idx == csi_buf_idx && slot->sounding_running)
++		return;
++
++	if (slot->sounding_running) {
++		rtw89_mac_bf_send_su_snd(rtwdev, slot, NULL, 0, false);
++		slot->sounding_running = false;
++	}
++
++	slot->mac_idx = rtwvif_link->mac_idx;
++	slot->bw = bw;
++	slot->nc = nc;
++	slot->csi_buf_idx = csi_buf_idx;
++	ether_addr_copy(slot->ta, vif->addr);
++
++	ret = rtw89_mac_bf_set_csi_buf_idx_ax(rtwdev, slot->mac_idx,
++					      slot->mac_id, slot->txbf_idx,
++					      slot->csi_buf_idx);
++	if (ret || bfer->pause_cnt > 0)
++		return;
++
++	if (rtw89_mac_bf_bfer_hw_init_ax(rtwdev, slot->mac_idx))
++		return;
++
++	rtw89_mac_bf_set_rxd_zld_en_ax(rtwdev, slot->mac_idx, true);
++
++	token = (++bfer->dialog_token) & 0x3f;
++	if (!token)
++		token = (++bfer->dialog_token) & 0x3f;
++
++	ret = rtw89_mac_bf_send_su_snd(rtwdev, slot, slot->ta, token, true);
++	if (!ret) {
++		slot->sounding_running = true;
++		rtw89_debug(rtwdev, RTW89_DBG_BF,
++			    "AP SU-BFER updated slot=%u mac_id=%u bw=%u nc=%u csi_buf=0x%03x\n",
++			    slot_idx, slot->mac_id, slot->bw, slot->nc,
++			    slot->csi_buf_idx);
++	}
++}
++
++void rtw89_mac_bf_bfer_update_sta(struct rtw89_dev *rtwdev,
++				  struct rtw89_sta_link *rtwsta_link)
++{
++	__rtw89_mac_bf_bfer_update_sta(rtwdev, rtwsta_link, false);
++}
++
++struct rtw89_bfer_refresh_iter {
++	struct rtw89_dev *rtwdev;
++	bool force;
++};
++
++static void rtw89_mac_bf_bfer_refresh_iter(void *data,
++					   struct ieee80211_sta *sta)
++{
++	struct rtw89_bfer_refresh_iter *iter = data;
++	struct rtw89_sta *rtwsta = sta_to_rtwsta(sta);
++	struct rtw89_sta_link *rtwsta_link;
++	unsigned int link_id;
++
++	rtw89_sta_for_each_link(rtwsta, rtwsta_link, link_id)
++		__rtw89_mac_bf_bfer_update_sta(iter->rtwdev, rtwsta_link,
++					       iter->force);
++}
++
++void rtw89_mac_bf_bfer_refresh_all(struct rtw89_dev *rtwdev)
++{
++	struct rtw89_bfer_refresh_iter iter = {
++		.rtwdev = rtwdev,
++		.force = true,
++	};
++
++	if (!rtwdev->su_bfer.active_cnt ||
++	    !test_bit(RTW89_FLAG_RUNNING, rtwdev->flags) ||
++	    !rtw89_ap_su_bfer_supported(rtwdev))
++		return;
++
++	ieee80211_iterate_stations_mtx(rtwdev->hw,
++				       rtw89_mac_bf_bfer_refresh_iter, &iter);
++}
++
++void rtw89_mac_bf_bfer_refresh_work(struct wiphy *wiphy,
++				    struct wiphy_work *work)
++{
++	struct rtw89_dev *rtwdev = container_of(work, struct rtw89_dev,
++						su_bfer.refresh_work);
++	struct rtw89_bfer_refresh_iter iter = {
++		.rtwdev = rtwdev,
++		.force = false,
++	};
++
++	lockdep_assert_wiphy(wiphy);
++
++	if (!rtwdev->su_bfer.active_cnt ||
++	    !test_bit(RTW89_FLAG_RUNNING, rtwdev->flags) ||
++	    !rtw89_ap_su_bfer_supported(rtwdev))
++		return;
++
++	ieee80211_iterate_stations_mtx(rtwdev->hw,
++				       rtw89_mac_bf_bfer_refresh_iter, &iter);
++}
++
++static u8 rtw89_mac_sr_encode_th(s8 dbm)
++{
++	s8 clamped = clamp_t(s8, dbm, -110, -47);
++
++	return (u8)((clamped + 110) << 2);
++}
++
++void rtw89_mac_sr_cfg(struct rtw89_dev *rtwdev,
++		      struct rtw89_vif_link *rtwvif_link)
++{
++	struct ieee80211_vif *vif = rtwvif_link_to_vif(rtwvif_link);
++	struct rtw89_ap_sr_info *sr = &rtwdev->ap_sr;
++	struct ieee80211_he_obss_pd obss_pd;
++	struct ieee80211_bss_conf *bss_conf;
++	bool he_support = false, bss_color_en = false;
++	bool non_srg_en, srg_en, val15_en, sr_en;
++	s8 non_srg_min = -82, non_srg_max = -82;
++	s8 srg_min = -82, srg_max = -82;
++	u8 mac_idx = rtwvif_link->mac_idx;
++	enum rtw89_phy_idx phy_idx = rtwvif_link->phy_idx;
++	u32 reg, th_val;
++	u32 color_bmap[2] = {}, bssid_bmap[2] = {};
++
++	if (vif->type != NL80211_IFTYPE_AP || !rtw89_is_ap_fw(rtwdev) ||
++	    !rtw89_is_rtl8852c_mac(rtwdev) ||
++	    !test_bit(RTW89_FLAG_RUNNING, rtwdev->flags))
++		return;
++
++	if (rtw89_mac_check_mac_en(rtwdev, mac_idx, RTW89_CMAC_SEL))
++		return;
++
++	rcu_read_lock();
++	bss_conf = rtw89_vif_rcu_dereference_link(rtwvif_link, false);
++	if (bss_conf) {
++		he_support = bss_conf->he_support;
++		bss_color_en = bss_conf->he_bss_color.enabled;
++		obss_pd = bss_conf->he_obss_pd;
++	}
++	rcu_read_unlock();
++
++	if (!bss_conf)
++		return;
++
++	non_srg_en = obss_pd.enable &&
++		     !(obss_pd.sr_ctrl &
++		       IEEE80211_HE_SPR_NON_SRG_OBSS_PD_SR_DISALLOWED);
++	srg_en = obss_pd.enable &&
++		 !!(obss_pd.sr_ctrl & IEEE80211_HE_SPR_SRG_INFORMATION_PRESENT);
++	val15_en = rtw89_ap_spatial_reuse_supported(rtwdev) && he_support &&
++		   obss_pd.enable &&
++		   !!(obss_pd.sr_ctrl &
++		      IEEE80211_HE_SPR_HESIGA_SR_VAL15_ALLOWED);
++	sr_en = rtw89_ap_spatial_reuse_supported(rtwdev) && he_support &&
++		bss_color_en && (non_srg_en || srg_en);
++
++	if (non_srg_en) {
++		if (obss_pd.sr_ctrl & IEEE80211_HE_SPR_NON_SRG_OFFSET_PRESENT)
++			non_srg_max = -82 + min_t(u8, obss_pd.non_srg_max_offset, 20);
++		else
++			non_srg_max = -62;
++	}
++
++	if (srg_en) {
++		srg_min = -82 + min_t(u8, obss_pd.min_offset, 20);
++		srg_max = -82 + min_t(u8, obss_pd.max_offset, 20);
++		if (srg_max < srg_min)
++			srg_max = srg_min;
++		color_bmap[0] = get_unaligned_le32(obss_pd.bss_color_bitmap);
++		color_bmap[1] = get_unaligned_le32(obss_pd.bss_color_bitmap + 4);
++		bssid_bmap[0] = get_unaligned_le32(obss_pd.partial_bssid_bitmap);
++		bssid_bmap[1] = get_unaligned_le32(obss_pd.partial_bssid_bitmap + 4);
++	}
++
++	th_val = (u32)rtw89_mac_sr_encode_th(non_srg_min) |
++		 ((u32)rtw89_mac_sr_encode_th(non_srg_max) << 8) |
++		 ((u32)rtw89_mac_sr_encode_th(srg_min) << 16) |
++		 ((u32)rtw89_mac_sr_encode_th(srg_max) << 24);
++
++	rtw89_write32(rtwdev, rtw89_mac_reg_by_idx(rtwdev, R_AX_RX_SR_TH, mac_idx),
++		      th_val);
++	rtw89_write32(rtwdev,
++		      rtw89_mac_reg_by_idx(rtwdev, R_AX_RX_SRG_BSSCOLOR_BMAP0, mac_idx),
++		      color_bmap[0]);
++	rtw89_write32(rtwdev,
++		      rtw89_mac_reg_by_idx(rtwdev, R_AX_RX_SRG_BSSCOLOR_BMAP1, mac_idx),
++		      color_bmap[1]);
++	rtw89_write32(rtwdev,
++		      rtw89_mac_reg_by_idx(rtwdev, R_AX_RX_SRG_PARTBSID_BMAP0, mac_idx),
++		      bssid_bmap[0]);
++	rtw89_write32(rtwdev,
++		      rtw89_mac_reg_by_idx(rtwdev, R_AX_RX_SRG_PARTBSID_BMAP1, mac_idx),
++		      bssid_bmap[1]);
++
++	reg = rtw89_mac_reg_by_idx(rtwdev, R_AX_TCR0, mac_idx);
++	if (val15_en)
++		rtw89_write32_set(rtwdev, reg, B_AX_TCR_SR_VAL15_ALLOW);
++	else
++		rtw89_write32_clr(rtwdev, reg, B_AX_TCR_SR_VAL15_ALLOW);
++
++	if (sr_en) {
++		rtw89_mac_txpwr_write32_mask(rtwdev, phy_idx, R_AX_PWR_SR_CTRL,
++					     B_AX_SR_PWR_REF_MASK, 0x20);
++		rtw89_mac_txpwr_write32_mask(rtwdev, phy_idx, R_AX_PWR_SR_CTRL,
++					     B_AX_SR_MCS_TH_MASK, 0x7b773);
++
++		if (!sr->orig_bb_0620_valid) {
++			sr->orig_bb_0620 = rtw89_phy_read32_idx(rtwdev,
++								R_BB_SR_WA_0620,
++								B_BB_SR_WA_MASK,
++								phy_idx);
++			sr->orig_bb_0620_valid = true;
++		}
++		rtw89_phy_write32_idx(rtwdev, R_BB_SR_WA_0620, B_BB_SR_WA_MASK,
++				      max_t(u8, sr->orig_bb_0620 + 2, 0x1c),
++				      phy_idx);
++
++		if (rtwdev->chip->chip_id == RTL8852C)
++			rtw89_write32_mask(rtwdev,
++					   rtw89_mac_reg_by_idx(rtwdev,
++								R_AX_PREBKF_CFG_1,
++								mac_idx),
++					   B_AX_SIFS_MACTXEN_T1_MASK, 0x3c);
++
++		rtw89_write8_set(rtwdev,
++				 rtw89_mac_reg_by_idx(rtwdev, R_AX_BSSID_SRC_CTRL,
++						      mac_idx),
++				 B_AX_PLCP_SRC_EN);
++		rtw89_write8_set(rtwdev,
++				 rtw89_mac_reg_by_idx(rtwdev, R_AX_RX_SR_CTRL,
++						      mac_idx),
++				 B_AX_SR_EN);
++	} else {
++		rtw89_write8_clr(rtwdev,
++				 rtw89_mac_reg_by_idx(rtwdev, R_AX_RX_SR_CTRL,
++						      mac_idx),
++				 B_AX_SR_EN);
++		if (sr->enabled) {
++			if (sr->orig_bb_0620_valid)
++				rtw89_phy_write32_idx(rtwdev, R_BB_SR_WA_0620,
++						      B_BB_SR_WA_MASK,
++						      sr->orig_bb_0620, phy_idx);
++			if (rtwdev->chip->chip_id == RTL8852C)
++				rtw89_write32_mask(rtwdev,
++						   rtw89_mac_reg_by_idx(rtwdev,
++									R_AX_PREBKF_CFG_1,
++									mac_idx),
++						   B_AX_SIFS_MACTXEN_T1_MASK, 0x3e);
++		}
++	}
++
++	sr->enabled = sr_en;
++	sr->val15_allowed = val15_en;
++	sr->mac_idx = mac_idx;
++	sr->phy_idx = phy_idx;
++	sr->non_srg_min_dbm = non_srg_min;
++	sr->non_srg_max_dbm = non_srg_max;
++	sr->srg_min_dbm = srg_min;
++	sr->srg_max_dbm = srg_max;
++	sr->srg_bsscolor_bmap[0] = color_bmap[0];
++	sr->srg_bsscolor_bmap[1] = color_bmap[1];
++	sr->srg_partbsid_bmap[0] = bssid_bmap[0];
++	sr->srg_partbsid_bmap[1] = bssid_bmap[1];
++}
++
++void rtw89_mac_sr_reset(struct rtw89_dev *rtwdev)
++{
++	struct rtw89_ap_sr_info *sr = &rtwdev->ap_sr;
++	bool hw_ok = test_bit(RTW89_FLAG_RUNNING, rtwdev->flags) &&
++		     !test_bit(RTW89_FLAG_SER_HANDLING, rtwdev->flags) &&
++		     rtw89_is_rtl8852c_mac(rtwdev);
++
++	if (hw_ok && !rtw89_mac_check_mac_en(rtwdev, sr->mac_idx, RTW89_CMAC_SEL)) {
++		if (sr->enabled) {
++			rtw89_write8_clr(rtwdev,
++					 rtw89_mac_reg_by_idx(rtwdev,
++							      R_AX_RX_SR_CTRL,
++							      sr->mac_idx),
++					 B_AX_SR_EN);
++			if (sr->orig_bb_0620_valid)
++				rtw89_phy_write32_idx(rtwdev, R_BB_SR_WA_0620,
++						      B_BB_SR_WA_MASK,
++						      sr->orig_bb_0620,
++						      sr->phy_idx);
++			if (rtwdev->chip->chip_id == RTL8852C)
++				rtw89_write32_mask(rtwdev,
++						   rtw89_mac_reg_by_idx(rtwdev,
++									R_AX_PREBKF_CFG_1,
++									sr->mac_idx),
++						   B_AX_SIFS_MACTXEN_T1_MASK, 0x3e);
++		}
++		if (sr->val15_allowed)
++			rtw89_write32_clr(rtwdev,
++					  rtw89_mac_reg_by_idx(rtwdev, R_AX_TCR0,
++							       sr->mac_idx),
++					  B_AX_TCR_SR_VAL15_ALLOW);
++	}
++
++	memset(sr, 0, sizeof(*sr));
++}
++
++ssize_t rtw89_mac_sr_dump(struct rtw89_dev *rtwdev, char *buf, size_t bufsz)
++{
++	struct rtw89_ap_sr_info *sr = &rtwdev->ap_sr;
++	bool running = test_bit(RTW89_FLAG_RUNNING, rtwdev->flags);
++	struct rtw89_vif *rtwvif;
++	struct rtw89_vif_link *rtwvif_link;
++	unsigned int link_id;
++	char *p = buf, *end = buf + bufsz;
++
++	p += scnprintf(p, end - p,
++		       "ap_spatial_reuse: %s (param=%u ap_fw=%u active=%u val15=%u)\n",
++		       rtw89_ap_spatial_reuse_supported(rtwdev) ? "supported" : "disabled",
++		       rtw89_ap_spatial_reuse, rtw89_is_ap_fw(rtwdev),
++		       sr->enabled, sr->val15_allowed);
++	p += scnprintf(p, end - p,
++		       "thresholds: non_srg=[%d, %d] dBm srg=[%d, %d] dBm\n",
++		       sr->non_srg_min_dbm, sr->non_srg_max_dbm,
++		       sr->srg_min_dbm, sr->srg_max_dbm);
++	p += scnprintf(p, end - p,
++		       "srg_bmap: bsscolor=0x%08x_%08x partbsid=0x%08x_%08x\n",
++		       sr->srg_bsscolor_bmap[1], sr->srg_bsscolor_bmap[0],
++		       sr->srg_partbsid_bmap[1], sr->srg_partbsid_bmap[0]);
++
++	rcu_read_lock();
++	rtw89_for_each_rtwvif(rtwdev, rtwvif) {
++		struct ieee80211_vif *vif = rtwvif_to_vif(rtwvif);
++
++		if (vif->type != NL80211_IFTYPE_AP)
++			continue;
++
++		rtw89_vif_for_each_link(rtwvif, rtwvif_link, link_id) {
++			struct ieee80211_bss_conf *bss_conf;
++
++			bss_conf = rtw89_vif_rcu_dereference_link(rtwvif_link,
++								  false);
++			if (!bss_conf)
++				continue;
++
++			p += scnprintf(p, end - p,
++				       "vif[port=%u]: he=%u bss_color=%u (en=%u partial=%u) obss_pd_en=%u sr_ctrl=0x%02x non_srg_off=%u srg_off=[%u,%u]\n",
++				       rtwvif_link->port,
++				       bss_conf->he_support,
++				       bss_conf->he_bss_color.color,
++				       bss_conf->he_bss_color.enabled,
++				       bss_conf->he_bss_color.partial,
++				       bss_conf->he_obss_pd.enable,
++				       bss_conf->he_obss_pd.sr_ctrl,
++				       bss_conf->he_obss_pd.non_srg_max_offset,
++				       bss_conf->he_obss_pd.min_offset,
++				       bss_conf->he_obss_pd.max_offset);
++		}
++	}
++	rcu_read_unlock();
++
++	if (running && rtw89_is_rtl8852c_mac(rtwdev) &&
++	    !rtw89_mac_check_mac_en(rtwdev, sr->mac_idx, RTW89_CMAC_SEL)) {
++		u8 mac_idx = sr->mac_idx;
++		enum rtw89_phy_idx phy_idx = sr->phy_idx;
++		u8 ce4a = rtw89_read8(rtwdev, rtw89_mac_reg_by_idx(rtwdev, R_AX_RX_SR_CTRL, mac_idx));
++		u8 ce4b = rtw89_read8(rtwdev, rtw89_mac_reg_by_idx(rtwdev, R_AX_BSSID_SRC_CTRL, mac_idx));
++		u32 ce4c = rtw89_read32(rtwdev, rtw89_mac_reg_by_idx(rtwdev, R_AX_RX_SR_TH, mac_idx));
++		u32 d23c = 0;
++		u32 bb_43ac = rtw89_phy_read32_idx(rtwdev, R_BSS_CLR_MAP, MASKDWORD, phy_idx);
++		u32 c6a0 = rtw89_read32(rtwdev, rtw89_mac_reg_by_idx(rtwdev, R_AX_PTCL_BSS_COLOR_0, mac_idx));
++		u32 ca00 = rtw89_read32(rtwdev, rtw89_mac_reg_by_idx(rtwdev, R_AX_TCR0, mac_idx));
++		u32 c33c = rtw89_read32(rtwdev, rtw89_mac_reg_by_idx(rtwdev, R_AX_PREBKF_CFG_1, mac_idx));
++		u32 bb_0620 = rtw89_phy_read32_idx(rtwdev, R_BB_SR_WA_0620, MASKDWORD, phy_idx);
++		u32 ce20 = rtw89_read32(rtwdev, rtw89_mac_reg_by_idx(rtwdev, R_AX_RX_FLTR_OPT, mac_idx));
++
++		rtw89_mac_txpwr_read32(rtwdev, phy_idx, R_AX_PWR_SR_CTRL, &d23c);
++
++		p += scnprintf(p, end - p,
++			       "hw_regs: 0xCE4A=0x%02x 0xCE4B=0x%02x 0xCE4C=0x%08x 0xD23C=0x%08x\n",
++			       ce4a, ce4b, ce4c, d23c);
++		p += scnprintf(p, end - p,
++			       "hw_regs: 0x43AC=0x%08x 0xC6A0=0x%08x 0xCA00=0x%08x 0xC33C=0x%08x 0x0620=0x%08x 0xCE20=0x%08x\n",
++			       bb_43ac, c6a0, ca00, c33c, bb_0620, ce20);
++	}
++
++	return p - buf;
 +}
 +
 +ssize_t rtw89_mac_bf_su_bfer_dump(struct rtw89_dev *rtwdev,
@@ -966,10 +1721,10 @@ Add two AP-mode features for RTL8852C and RTL8192XB when running AP firmware:
 +	int i;
 +
 +	p += scnprintf(p, end - p,
-+		       "ap_su_bfer: %s (param=%u ap_fw=%u tx_nss=%u hw_inited=%u)\n",
++		       "ap_su_bfer: %s (param=%u ap_fw=%u tx_nss=%u hw_inited=%u pause_cnt=%u)\n",
 +		       rtw89_ap_su_bfer_supported(rtwdev) ? "enabled" : "disabled",
 +		       rtw89_ap_su_bfer, rtw89_is_ap_fw(rtwdev),
-+		       rtwdev->hal.tx_nss, bfer->hw_inited);
++		       rtwdev->hal.tx_nss, bfer->hw_inited, bfer->pause_cnt);
 +	p += scnprintf(p, end - p, "active_slots: %u / %u\n",
 +		       bfer->active_cnt, RTW89_AP_SU_BFER_MAX_SLOTS);
 +
@@ -1026,7 +1781,7 @@ Add two AP-mode features for RTL8852C and RTL8192XB when running AP firmware:
  	rcu_read_lock();
  
  	link_sta = rtw89_sta_rcu_dereference_link(rtwsta_link, true);
-@@ -6967,6 +7476,9 @@
+@@ -6967,6 +7989,9 @@ void rtw89_mac_bf_disassoc(struct rtw89_dev *rtwdev,
  {
  	struct ieee80211_vif *vif = rtwvif_link_to_vif(rtwvif_link);
  
@@ -1036,9 +1791,11 @@ Add two AP-mode features for RTL8852C and RTL8192XB when running AP firmware:
  	if (vif->type == NL80211_IFTYPE_AP &&
  	    test_bit(RTW89_FLAG_BFEE_MON, rtwdev->flags))
  		return;
+diff --git a/drivers/net/wireless/realtek/rtw89/mac.h b/drivers/net/wireless/realtek/rtw89/mac.h
+index b927c7c..d1fb6ed 100644
 --- a/drivers/net/wireless/realtek/rtw89/mac.h
 +++ b/drivers/net/wireless/realtek/rtw89/mac.h
-@@ -1518,6 +1518,13 @@
+@@ -1518,6 +1518,26 @@ void rtw89_mac_bf_assoc(struct rtw89_dev *rtwdev,
  void rtw89_mac_bf_disassoc(struct rtw89_dev *rtwdev,
  			   struct rtw89_vif_link *rtwvif_link,
  			   struct rtw89_sta_link *rtwsta_link);
@@ -1047,14 +1804,181 @@ Add two AP-mode features for RTL8852C and RTL8192XB when running AP firmware:
 +				struct rtw89_vif_link *rtwvif_link,
 +				struct rtw89_sta_link *rtwsta_link);
 +void rtw89_mac_bf_bfer_stop(struct rtw89_dev *rtwdev);
++void rtw89_mac_bf_bfer_pause(struct rtw89_dev *rtwdev, bool pause);
++void rtw89_mac_bf_bfer_update_sta(struct rtw89_dev *rtwdev,
++				  struct rtw89_sta_link *rtwsta_link);
++void rtw89_mac_bf_bfer_refresh_all(struct rtw89_dev *rtwdev);
++void rtw89_mac_bf_bfer_refresh_work(struct wiphy *wiphy,
++				    struct wiphy_work *work);
 +ssize_t rtw89_mac_bf_su_bfer_dump(struct rtw89_dev *rtwdev,
 +				  char *buf, size_t bufsz);
++void rtw89_mac_port_cfg_bss_color(struct rtw89_dev *rtwdev,
++				  struct rtw89_vif_link *rtwvif_link);
++void rtw89_mac_sr_cfg(struct rtw89_dev *rtwdev,
++		      struct rtw89_vif_link *rtwvif_link);
++void rtw89_mac_sr_reset(struct rtw89_dev *rtwdev);
++ssize_t rtw89_mac_sr_dump(struct rtw89_dev *rtwdev,
++			  char *buf, size_t bufsz);
  void rtw89_mac_bf_set_gid_table(struct rtw89_dev *rtwdev, struct ieee80211_vif *vif,
  				struct ieee80211_bss_conf *conf);
  void rtw89_mac_bf_monitor_calc(struct rtw89_dev *rtwdev,
+diff --git a/drivers/net/wireless/realtek/rtw89/mac80211.c b/drivers/net/wireless/realtek/rtw89/mac80211.c
+index 77fd7c7..829c840 100644
+--- a/drivers/net/wireless/realtek/rtw89/mac80211.c
++++ b/drivers/net/wireless/realtek/rtw89/mac80211.c
+@@ -331,13 +331,70 @@ static int rtw89_ops_change_interface(struct ieee80211_hw *hw,
+ 	return ret;
+ }
+ 
++static bool rtw89_ap_has_he_bss_color(struct rtw89_dev *rtwdev)
++{
++	struct rtw89_vif *rtwvif;
++	struct rtw89_vif_link *rtwvif_link;
++	struct ieee80211_bss_conf *bss_conf;
++	unsigned int link_id;
++	bool found = false;
++
++	if (!rtw89_is_ap_fw(rtwdev))
++		return false;
++
++	rcu_read_lock();
++	rtw89_for_each_rtwvif(rtwdev, rtwvif) {
++		struct ieee80211_vif *vif = rtwvif_to_vif(rtwvif);
++
++		if (vif->type != NL80211_IFTYPE_AP)
++			continue;
++
++		rtw89_vif_for_each_link(rtwvif, rtwvif_link, link_id) {
++			bss_conf = rtw89_vif_rcu_dereference_link(rtwvif_link,
++								  false);
++			if (bss_conf && bss_conf->he_support &&
++			    bss_conf->he_bss_color.enabled) {
++				found = true;
++				break;
++			}
++		}
++		if (found)
++			break;
++	}
++	rcu_read_unlock();
++
++	return found;
++}
++
++static void rtw89_apply_rx_fltr(struct rtw89_dev *rtwdev)
++{
++	u32 rx_fltr = rtwdev->hal.rx_fltr;
++
++	/* mac80211 doesn't configure filter when HW scan, driver need to
++	 * set by itself. However, during P2P scan might have configure
++	 * filter to overwrite filter that HW scan needed, so we need to
++	 * check scan and append related filter
++	 */
++	if (rtwdev->scanning) {
++		rx_fltr &= ~B_AX_A_BCN_CHK_EN;
++		rx_fltr &= ~B_AX_A_BC;
++		rx_fltr &= ~B_AX_A_A1_MATCH;
++	} else if (rtw89_ap_has_he_bss_color(rtwdev)) {
++		rx_fltr &= ~B_AX_A_BCN_CHK_EN;
++	}
++
++	rtw89_mac_set_rx_fltr(rtwdev, RTW89_MAC_0, rx_fltr);
++	if (!rtwdev->dbcc_en)
++		return;
++	rtw89_mac_set_rx_fltr(rtwdev, RTW89_MAC_1, rx_fltr);
++}
++
+ static void rtw89_ops_configure_filter(struct ieee80211_hw *hw,
+ 				       unsigned int changed_flags,
+ 				       unsigned int *new_flags,
+ 				       u64 multicast)
+ {
+ 	struct rtw89_dev *rtwdev = hw->priv;
+-	u32 rx_fltr;
+ 
+ 	lockdep_assert_wiphy(hw->wiphy);
+ 
+@@ -390,23 +447,7 @@ static void rtw89_ops_configure_filter(struct ieee80211_hw *hw,
+ 	else
+ 		rtwdev->hal.rx_fltr &= ~B_AX_SNIFFER_MODE;
+ 
+-	rx_fltr = rtwdev->hal.rx_fltr;
+-
+-	/* mac80211 doesn't configure filter when HW scan, driver need to
+-	 * set by itself. However, during P2P scan might have configure
+-	 * filter to overwrite filter that HW scan needed, so we need to
+-	 * check scan and append related filter
+-	 */
+-	if (rtwdev->scanning) {
+-		rx_fltr &= ~B_AX_A_BCN_CHK_EN;
+-		rx_fltr &= ~B_AX_A_BC;
+-		rx_fltr &= ~B_AX_A_A1_MATCH;
+-	}
+-
+-	rtw89_mac_set_rx_fltr(rtwdev, RTW89_MAC_0, rx_fltr);
+-	if (!rtwdev->dbcc_en)
+-		return;
+-	rtw89_mac_set_rx_fltr(rtwdev, RTW89_MAC_1, rx_fltr);
++	rtw89_apply_rx_fltr(rtwdev);
+ }
+ 
+ static const u8 ac_to_fw_idx[IEEE80211_NUM_ACS] = {
+@@ -919,8 +960,19 @@ static void rtw89_ops_link_info_changed(struct ieee80211_hw *hw,
+ 	if (changed & BSS_CHANGED_ERP_SLOT)
+ 		rtw89_conf_tx(rtwdev, rtwvif_link);
+ 
+-	if (changed & BSS_CHANGED_HE_BSS_COLOR)
++	if (changed & BSS_CHANGED_HE_BSS_COLOR) {
+ 		rtw89_phy_set_bss_color(rtwdev, rtwvif_link);
++		if (vif->type == NL80211_IFTYPE_AP && rtw89_is_ap_fw(rtwdev)) {
++			rtw89_mac_port_cfg_bss_color(rtwdev, rtwvif_link);
++			rtw89_cam_bssid_changed(rtwdev, rtwvif_link);
++			rtw89_fw_h2c_cam(rtwdev, rtwvif_link, NULL, NULL,
++					 RTW89_ROLE_INFO_CHANGE);
++			rtw89_apply_rx_fltr(rtwdev);
++		}
++	}
++
++	if (changed & (BSS_CHANGED_HE_OBSS_PD | BSS_CHANGED_HE_BSS_COLOR))
++		rtw89_mac_sr_cfg(rtwdev, rtwvif_link);
+ 
+ 	if (changed & BSS_CHANGED_MU_GROUPS)
+ 		rtw89_mac_bf_set_gid_table(rtwdev, vif, conf);
+@@ -1046,6 +1098,8 @@ static int rtw89_ops_start_ap(struct ieee80211_hw *hw,
+ 	ether_addr_copy(rtwvif_link->bssid, link_conf->bssid);
+ 	rtw89_cam_bssid_changed(rtwdev, rtwvif_link);
+ 	rtw89_mac_port_update(rtwdev, rtwvif_link);
++	rtw89_mac_sr_cfg(rtwdev, rtwvif_link);
++	rtw89_apply_rx_fltr(rtwdev);
+ 	rtw89_chip_h2c_assoc_cmac_tbl(rtwdev, rtwvif_link, NULL);
+ 	rtw89_fw_h2c_role_maintain(rtwdev, rtwvif_link, NULL, RTW89_ROLE_TYPE_CHANGE);
+ 	rtw89_fw_h2c_join_info(rtwdev, rtwvif_link, NULL, true);
+@@ -1836,6 +1890,7 @@ static int rtw89_ops_post_channel_switch(struct ieee80211_hw *hw,
+ 				       false);
+ 	rtw89_wfo_csa_block_tx(rtwdev, vif, false);
+ 	rtw89_wfo_chan_switch_pause(rtwdev, false);
++	rtw89_mac_bf_bfer_refresh_all(rtwdev);
+ 
+ 	return 0;
+ }
+diff --git a/drivers/net/wireless/realtek/rtw89/phy.c b/drivers/net/wireless/realtek/rtw89/phy.c
+index 020e821..1b46afe 100644
 --- a/drivers/net/wireless/realtek/rtw89/phy.c
 +++ b/drivers/net/wireless/realtek/rtw89/phy.c
-@@ -6113,6 +6113,119 @@
+@@ -575,6 +575,12 @@ void rtw89_phy_ra_update_sta_link(struct rtw89_dev *rtwdev,
+ 		    ra->giltf);
+ 
+ 	rtw89_fw_h2c_ra(rtwdev, ra, false);
++
++	if ((changed & (IEEE80211_RC_BW_CHANGED | IEEE80211_RC_NSS_CHANGED)) &&
++	    vif->type == NL80211_IFTYPE_AP &&
++	    rtwdev->su_bfer.active_cnt)
++		wiphy_work_queue(rtwdev->hw->wiphy,
++				 &rtwdev->su_bfer.refresh_work);
+ }
+ 
+ void rtw89_phy_ra_update_sta(struct rtw89_dev *rtwdev, struct ieee80211_sta *sta,
+@@ -6128,6 +6134,428 @@ static void rtw89_phy_antdiv_init(struct rtw89_dev *rtwdev)
  	rtw89_phy_antdiv_reg_init(rtwdev);
  }
  
@@ -1171,10 +2095,319 @@ Add two AP-mode features for RTL8852C and RTL8192XB when running AP firmware:
 +	return p - buf;
 +}
 +
++static void rtw89_phy_sta_tpc_write_macid(struct rtw89_dev *rtwdev,
++					  enum rtw89_phy_idx phy_idx,
++					  u8 mac_id, s8 cap_dbm, bool en)
++{
++	u32 reg;
++	u32 val = 0;
++
++	if (mac_id >= 128)
++		return;
++
++	reg = R_AX_PWR_MACID_LMT_TABLE0 + 4 * mac_id;
++	if (en) {
++		u8 cap_x2 = (u8)((s8)(clamp_t(s8, cap_dbm, 0, 30) * 2));
++
++		val = B_AX_PWR_MACID_LMT_1TX_EN |
++		      B_AX_PWR_MACID_LMT_2TX_EN |
++		      cap_x2 | ((u32)cap_x2 << 8);
++	}
++
++	rtw89_mac_txpwr_write32(rtwdev, phy_idx, reg, val);
++}
++
++static void rtw89_phy_sta_tpc_set_master(struct rtw89_dev *rtwdev,
++					 enum rtw89_phy_idx phy_idx, bool en)
++{
++	if (en)
++		rtw89_mac_txpwr_write32_mask(rtwdev, phy_idx, R_AX_PWR_MACID_LMT_EN,
++					     B_AX_PWR_MACID_LMT_EN, 1);
++	rtwdev->sta_tpc_master_en = en;
++}
++
++void rtw89_phy_sta_tpc_clear_sta(struct rtw89_dev *rtwdev,
++				 struct rtw89_vif_link *rtwvif_link,
++				 struct rtw89_sta_link *rtwsta_link)
++{
++	bool hw_ok = test_bit(RTW89_FLAG_RUNNING, rtwdev->flags) &&
++		     !test_bit(RTW89_FLAG_SER_HANDLING, rtwdev->flags) &&
++		     rtw89_is_rtl8852c_mac(rtwdev);
++
++	if (hw_ok && rtw89_is_ap_fw(rtwdev) && rtwsta_link->tpc_lv)
++		rtw89_phy_sta_tpc_write_macid(rtwdev, rtwvif_link->phy_idx,
++					      rtwsta_link->mac_id, 0, false);
++
++	rtwsta_link->tpc_lv = 0;
++	rtwsta_link->tpc_cap_dbm = 0;
++	rtwsta_link->tpc_last_rssi = 0;
++}
++
++static void rtw89_phy_sta_tpc_stop_iter(void *data, struct ieee80211_sta *sta)
++{
++	struct rtw89_dev *rtwdev = data;
++	struct rtw89_sta *rtwsta = sta_to_rtwsta(sta);
++	struct rtw89_sta_link *rtwsta_link;
++	unsigned int link_id;
++
++	rtw89_sta_for_each_link(rtwsta, rtwsta_link, link_id)
++		rtw89_phy_sta_tpc_clear_sta(rtwdev, rtwsta_link->rtwvif_link,
++					    rtwsta_link);
++}
++
++void rtw89_phy_sta_tpc_stop(struct rtw89_dev *rtwdev)
++{
++	bool hw_ok = test_bit(RTW89_FLAG_RUNNING, rtwdev->flags) &&
++		     !test_bit(RTW89_FLAG_SER_HANDLING, rtwdev->flags) &&
++		     rtw89_is_rtl8852c_mac(rtwdev);
++
++	if (!rtw89_is_ap_fw(rtwdev) || !rtw89_is_rtl8852c_mac(rtwdev))
++		return;
++
++	ieee80211_iterate_stations_mtx(rtwdev->hw, rtw89_phy_sta_tpc_stop_iter,
++				       rtwdev);
++
++	if (hw_ok && rtwdev->sta_tpc_master_en)
++		rtw89_phy_sta_tpc_set_master(rtwdev, RTW89_PHY_0, false);
++	else
++		rtwdev->sta_tpc_master_en = false;
++}
++
++static u8 rtw89_phy_sta_tpc_calc_lv(u8 old_lv, s8 rssi, bool noisy)
++{
++	if (noisy) {
++		if (rssi >= -18 || (old_lv >= 1 && rssi >= -21))
++			return 1;
++		return 0;
++	}
++
++	if (rssi >= -20 || (old_lv == 3 && rssi >= -23))
++		return 3;
++	if (rssi >= -26 || (old_lv >= 2 && rssi >= -29))
++		return 2;
++	if (rssi >= -32 || (old_lv >= 1 && rssi >= -35))
++		return 1;
++
++	return 0;
++}
++
++static s8 rtw89_phy_sta_tpc_lv_to_cap(u8 lv)
++{
++	switch (lv) {
++	case 3:
++		return 11;
++	case 2:
++		return 15;
++	case 1:
++		return 18;
++	default:
++		return 0;
++	}
++}
++
++struct rtw89_sta_tpc_iter {
++	struct rtw89_dev *rtwdev;
++	bool any_active;
++	enum rtw89_phy_idx active_phy_idx;
++};
++
++static void rtw89_phy_sta_tpc_track_iter(void *data, struct ieee80211_sta *sta)
++{
++	struct rtw89_sta_tpc_iter *iter = data;
++	struct rtw89_dev *rtwdev = iter->rtwdev;
++	struct rtw89_sta *rtwsta = sta_to_rtwsta(sta);
++	struct rtw89_sta_link *rtwsta_link;
++	unsigned int link_id;
++
++	rtw89_sta_for_each_link(rtwsta, rtwsta_link, link_id) {
++		struct rtw89_vif_link *rtwvif_link = rtwsta_link->rtwvif_link;
++		struct ieee80211_vif *vif = rtwvif_link_to_vif(rtwvif_link);
++		const struct rtw89_chan *chan;
++		struct rtw89_bb_ctx *bb;
++		struct ieee80211_bss_conf *bss_conf;
++		u8 rssi_raw, nhm_ratio, new_lv;
++		s8 avg_rssi = 0, cap_dbm = 0;
++		int max_pwr = INT_MAX;
++		bool noisy;
++
++		if (vif->type != NL80211_IFTYPE_AP || rtwsta_link->mac_id >= 128)
++			continue;
++
++		chan = rtw89_chan_get(rtwdev, rtwvif_link->chanctx_idx);
++		bb = rtw89_get_bb_ctx(rtwdev, rtwvif_link->phy_idx);
++		nhm_ratio = bb ? bb->env_monitor.nhm_ratio : 0;
++		noisy = nhm_ratio >= 50;
++
++		rssi_raw = ewma_rssi_read(&rtwsta_link->avg_rssi);
++		if (!rssi_raw) {
++			new_lv = 0;
++		} else {
++			avg_rssi = RTW89_RSSI_RAW_TO_DBM(rssi_raw);
++			rtwsta_link->tpc_last_rssi = avg_rssi;
++			if (!rtw89_ap_sta_tpc_160m &&
++			    chan->band_width == RTW89_CHANNEL_WIDTH_160)
++				new_lv = 0;
++			else
++				new_lv = rtw89_phy_sta_tpc_calc_lv(rtwsta_link->tpc_lv,
++								   avg_rssi,
++								   noisy);
++		}
++
++		if (new_lv) {
++			cap_dbm = rtw89_phy_sta_tpc_lv_to_cap(new_lv);
++
++			if (rtwdev->txpower_dbm != INT_MIN &&
++			    rtwdev->txpower_dbm > 0)
++				max_pwr = min(max_pwr, rtwdev->txpower_dbm);
++
++			rcu_read_lock();
++			bss_conf = rtw89_vif_rcu_dereference_link(rtwvif_link,
++								  false);
++			if (bss_conf) {
++				struct ieee80211_chanctx_conf *ctx;
++
++				if (bss_conf->txpower != INT_MIN &&
++				    bss_conf->txpower > 0)
++					max_pwr = min(max_pwr, bss_conf->txpower);
++				ctx = rcu_dereference(bss_conf->chanctx_conf);
++				if (ctx && ctx->def.chan &&
++				    ctx->def.chan->max_power > 0)
++					max_pwr = min(max_pwr,
++						      ctx->def.chan->max_power);
++			}
++			rcu_read_unlock();
++
++			if (max_pwr != INT_MAX && cap_dbm > max_pwr)
++				cap_dbm = max_pwr;
++		}
++
++		if (new_lv != rtwsta_link->tpc_lv ||
++		    cap_dbm != rtwsta_link->tpc_cap_dbm) {
++			rtw89_phy_sta_tpc_write_macid(rtwdev,
++						      rtwvif_link->phy_idx,
++						      rtwsta_link->mac_id,
++						      cap_dbm, new_lv != 0);
++			rtwsta_link->tpc_lv = new_lv;
++			rtwsta_link->tpc_cap_dbm = cap_dbm;
++		}
++
++		if (new_lv) {
++			iter->any_active = true;
++			iter->active_phy_idx = rtwvif_link->phy_idx;
++		}
++	}
++}
++
++void rtw89_phy_sta_tpc_track(struct rtw89_dev *rtwdev)
++{
++	struct rtw89_sta_tpc_iter iter = {
++		.rtwdev = rtwdev,
++		.any_active = false,
++		.active_phy_idx = RTW89_PHY_0,
++	};
++
++	if (!rtw89_is_ap_fw(rtwdev) || !rtw89_is_rtl8852c_mac(rtwdev) ||
++	    !test_bit(RTW89_FLAG_RUNNING, rtwdev->flags) ||
++	    test_bit(RTW89_FLAG_SER_HANDLING, rtwdev->flags))
++		return;
++
++	if (!rtw89_ap_sta_tpc_supported(rtwdev)) {
++		if (rtwdev->sta_tpc_master_en)
++			rtw89_phy_sta_tpc_stop(rtwdev);
++		return;
++	}
++
++	ieee80211_iterate_stations_mtx(rtwdev->hw, rtw89_phy_sta_tpc_track_iter,
++				       &iter);
++
++	if (iter.any_active != rtwdev->sta_tpc_master_en)
++		rtw89_phy_sta_tpc_set_master(rtwdev, iter.active_phy_idx,
++					     iter.any_active);
++}
++
++struct rtw89_sta_tpc_dump_iter {
++	struct rtw89_dev *rtwdev;
++	char *p;
++	char *end;
++	bool running;
++};
++
++static void rtw89_phy_sta_tpc_dump_iter(void *data, struct ieee80211_sta *sta)
++{
++	struct rtw89_sta_tpc_dump_iter *iter = data;
++	struct rtw89_dev *rtwdev = iter->rtwdev;
++	struct rtw89_sta *rtwsta = sta_to_rtwsta(sta);
++	struct rtw89_sta_link *rtwsta_link;
++	unsigned int link_id;
++
++	rtw89_sta_for_each_link(rtwsta, rtwsta_link, link_id) {
++		struct rtw89_vif_link *rtwvif_link = rtwsta_link->rtwvif_link;
++		struct ieee80211_vif *vif = rtwvif_link_to_vif(rtwvif_link);
++		u8 rssi_raw;
++		s8 avg_rssi;
++		u32 hw_reg = 0;
++
++		if (vif->type != NL80211_IFTYPE_AP || rtwsta_link->mac_id >= 128)
++			continue;
++
++		rssi_raw = ewma_rssi_read(&rtwsta_link->avg_rssi);
++		avg_rssi = rssi_raw ? RTW89_RSSI_RAW_TO_DBM(rssi_raw) : 0;
++
++		if (iter->running && rtw89_is_rtl8852c_mac(rtwdev))
++			rtw89_mac_txpwr_read32(rtwdev, rtwvif_link->phy_idx,
++					       R_AX_PWR_MACID_LMT_TABLE0 +
++					       4 * rtwsta_link->mac_id,
++					       &hw_reg);
++
++		iter->p += scnprintf(iter->p, iter->end - iter->p,
++				     "sta[%pM]: mac_id=%u avg_rssi=%d dBm lv=%u cap=%d dBm hw_0x%04x=0x%08x\n",
++				     sta->addr, rtwsta_link->mac_id, avg_rssi,
++				     rtwsta_link->tpc_lv,
++				     rtwsta_link->tpc_cap_dbm,
++				     R_AX_PWR_MACID_LMT_TABLE0 +
++				     4 * rtwsta_link->mac_id,
++				     hw_reg);
++	}
++}
++
++ssize_t rtw89_phy_sta_tpc_dump(struct rtw89_dev *rtwdev,
++			       char *buf, size_t bufsz)
++{
++	struct rtw89_bb_ctx *bb = rtw89_get_bb_ctx(rtwdev, RTW89_PHY_0);
++	bool running = test_bit(RTW89_FLAG_RUNNING, rtwdev->flags);
++	struct rtw89_sta_tpc_dump_iter iter = {
++		.rtwdev = rtwdev,
++		.p = buf,
++		.end = buf + bufsz,
++		.running = running,
++	};
++	u32 master_reg = 0;
++
++	if (running && rtw89_is_rtl8852c_mac(rtwdev))
++		rtw89_mac_txpwr_read32(rtwdev, RTW89_PHY_0,
++				       R_AX_PWR_MACID_LMT_EN, &master_reg);
++
++	iter.p += scnprintf(iter.p, iter.end - iter.p,
++			    "ap_sta_tpc: %s (param=%u tpc_160m=%u ap_fw=%u master_sw=%u)\n",
++			    rtw89_ap_sta_tpc_supported(rtwdev) ? "enabled" : "disabled",
++			    rtw89_ap_sta_tpc, rtw89_ap_sta_tpc_160m,
++			    rtw89_is_ap_fw(rtwdev), rtwdev->sta_tpc_master_en);
++	iter.p += scnprintf(iter.p, iter.end - iter.p,
++			    "hw_0xD20C: 0x%08x (en=%u) nhm_ratio=%u%% nhm_pwr=%u\n",
++			    master_reg, !!(master_reg & B_AX_PWR_MACID_LMT_EN),
++			    bb ? bb->env_monitor.nhm_ratio : 0,
++			    bb ? bb->env_monitor.nhm_pwr : 0);
++
++	ieee80211_iterate_stations_mtx(rtwdev->hw, rtw89_phy_sta_tpc_dump_iter,
++				       &iter);
++
++	return iter.p - buf;
++}
++
  static void rtw89_phy_thermal_protect(struct rtw89_dev *rtwdev)
  {
  	struct rtw89_phy_stat *phystat = &rtwdev->phystat;
-@@ -6120,8 +6233,35 @@
+@@ -6135,8 +6563,35 @@ static void rtw89_phy_thermal_protect(struct rtw89_dev *rtwdev)
  	u8 th_max = phystat->last_thermal_max;
  	u8 lv = hal->thermal_prot_lv;
  
@@ -1212,9 +2445,11 @@ Add two AP-mode features for RTL8852C and RTL8192XB when running AP firmware:
  		return;
  
  	if (th_max > hal->thermal_prot_th && lv < RTW89_THERMAL_PROT_LV_MAX)
+diff --git a/drivers/net/wireless/realtek/rtw89/phy.h b/drivers/net/wireless/realtek/rtw89/phy.h
+index 3e6500a..fa3d45b 100644
 --- a/drivers/net/wireless/realtek/rtw89/phy.h
 +++ b/drivers/net/wireless/realtek/rtw89/phy.h
-@@ -1009,6 +1009,13 @@
+@@ -1009,6 +1009,20 @@ void rtw89_phy_config_rf_reg_v1(struct rtw89_dev *rtwdev,
  				enum rtw89_rf_path rf_path,
  				void *extra_data);
  void rtw89_phy_dm_init(struct rtw89_dev *rtwdev);
@@ -1225,9 +2460,18 @@ Add two AP-mode features for RTL8852C and RTL8192XB when running AP firmware:
 +void rtw89_phy_thermal_protect_reset(struct rtw89_dev *rtwdev);
 +ssize_t rtw89_phy_thermal_dump(struct rtw89_dev *rtwdev,
 +			       char *buf, size_t bufsz);
++void rtw89_phy_sta_tpc_track(struct rtw89_dev *rtwdev);
++void rtw89_phy_sta_tpc_clear_sta(struct rtw89_dev *rtwdev,
++				 struct rtw89_vif_link *rtwvif_link,
++				 struct rtw89_sta_link *rtwsta_link);
++void rtw89_phy_sta_tpc_stop(struct rtw89_dev *rtwdev);
++ssize_t rtw89_phy_sta_tpc_dump(struct rtw89_dev *rtwdev,
++			       char *buf, size_t bufsz);
  const struct rtw89_phy_rfe_table_set *
  rtw89_phy_find_rfe_tables(struct rtw89_dev *rtwdev);
  void rtw89_phy_route_rfe_gpio(struct rtw89_dev *rtwdev, enum rtw89_rf_path path,
+diff --git a/drivers/net/wireless/realtek/rtw89/reg.h b/drivers/net/wireless/realtek/rtw89/reg.h
+index 187d660..4c825b8 100644
 --- a/drivers/net/wireless/realtek/rtw89/reg.h
 +++ b/drivers/net/wireless/realtek/rtw89/reg.h
 @@ -3248,6 +3248,15 @@
@@ -1256,3 +2500,53 @@ Add two AP-mode features for RTL8852C and RTL8192XB when running AP firmware:
  #define B_AX_UID_FILTER_MASK GENMASK(31, 24)
  #define B_AX_UNSPT_FILTER_SH 22
  #define B_AX_UNSPT_FILTER_MASK GENMASK(23, 22)
+@@ -3405,6 +3417,17 @@
+ #define B_AX_BSSCOLOR_MATCH BIT(1)
+ #define B_AX_PLCP_SRC_EN BIT(0)
+ 
++#define R_AX_RX_SR_TH 0xCE4C
++#define R_AX_RX_SR_TH_C1 0xEE4C
++#define R_AX_RX_SRG_BSSCOLOR_BMAP0 0xCE50
++#define R_AX_RX_SRG_BSSCOLOR_BMAP0_C1 0xEE50
++#define R_AX_RX_SRG_BSSCOLOR_BMAP1 0xCE54
++#define R_AX_RX_SRG_BSSCOLOR_BMAP1_C1 0xEE54
++#define R_AX_RX_SRG_PARTBSID_BMAP0 0xCE58
++#define R_AX_RX_SRG_PARTBSID_BMAP0_C1 0xEE58
++#define R_AX_RX_SRG_PARTBSID_BMAP1 0xCE5C
++#define R_AX_RX_SRG_PARTBSID_BMAP1_C1 0xEE5C
++
+ #define R_AX_CSIRPT_OPTION 0xCE64
+ #define R_AX_CSIRPT_OPTION_C1 0xEE64
+ #define B_AX_CSIPRT_HESU_AID_EN BIT(25)
+@@ -3508,6 +3531,8 @@
+ #define B_AX_FORCE_PWR_BY_RATE_VALUE_MASK GENMASK(8, 0)
+ 
+ #define R_AX_PWR_RATE_OFST_CTRL 0xD204
++#define R_AX_PWR_MACID_LMT_EN 0xD20C
++#define B_AX_PWR_MACID_LMT_EN BIT(29)
+ #define R_AX_PWR_COEXT_CTRL 0xD220
+ #define B_AX_TXAGC_BT_EN BIT(1)
+ #define B_AX_TXAGC_BT_MASK GENMASK(11, 3)
+@@ -3516,6 +3541,10 @@
+ #define R_AX_PWR_SWING_OTHER_CTRL0_C1 0xF230
+ #define B_AX_CFIR_BY_RATE_OFF_MASK GENMASK(17, 0)
+ 
++#define R_AX_PWR_SR_CTRL 0xD23C
++#define B_AX_SR_PWR_REF_MASK GENMASK(6, 0)
++#define B_AX_SR_MCS_TH_MASK GENMASK(27, 8)
++
+ #define R_AX_PWR_UL_CTRL0 0xD240
+ #define R_AX_PWR_UL_CTRL2 0xD248
+ #define B_AX_PWR_UL_CFO_MASK GENMASK(2, 0)
+@@ -3572,6 +3601,11 @@
+ #define R_AX_PWR_RU_LMT_MAX R_AX_PWR_RU_LMT_TABLE11
+ #define R_AX_PWR_MACID_LMT_TABLE0 0xD36C
+ #define R_AX_PWR_MACID_LMT_TABLE127 0xD568
++#define B_AX_PWR_MACID_LMT_1TX_EN BIT(24)
++#define B_AX_PWR_MACID_LMT_2TX_EN BIT(25)
++
++#define R_BB_SR_WA_0620 0x0620
++#define B_BB_SR_WA_MASK GENMASK(13, 8)
+ 
+ #define R_AX_PATH_COM0 0xD800
+ #define AX_PATH_COM0_DFVAL 0x00000000

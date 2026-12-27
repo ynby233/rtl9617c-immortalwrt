@@ -13,6 +13,12 @@ import * as iface from 'wifi.iface';
 
 const PSK_HEX = /^[0-9a-fA-F]{64}$/;
 
+let hostapd_wnm;
+function hostapd_has_wnm() {
+	hostapd_wnm ??= (!fs.access('/usr/sbin/hostapd', 'x') || !system('/usr/sbin/hostapd -veap'));
+	return hostapd_wnm;
+}
+
 function key_kind(key) {
 	const n = length(key);
 
@@ -184,6 +190,10 @@ function iface_setup(config) {
 	config.ssid2 = config.ssid;
 	config.wmm_enabled = 1;
 	set_default(config, 'uapsd_advertisement_enabled', 1);
+	if (hostapd_has_wnm())
+		set_default(config, 'bss_transition', true);
+	else
+		config.bss_transition = null;
 	append_string_vars(config, [ 'ssid2' ]);
 
 	/* vendor_elements is a single concatenated hex blob, not one per line */
@@ -282,8 +292,12 @@ function iface_auth_type(config, band, eht) {
 	if (config.own_ip_addr)
 		config.dynamic_own_ip_addr = null;
 
-	if (!config.wpa)
+	if (!config.wpa) {
 		config.wpa_disable_eapol_key_retries = null;
+		config.wpa_group_rekey = null;
+	} else {
+		set_default(config, 'wpa_group_rekey', 3600);
+	}
 
 	switch(config.auth_type) {
 	case 'none':
@@ -414,6 +428,7 @@ function iface_wps(config, band) {
 }
 
 function iface_rrm(config) {
+	set_default(config, 'ieee80211k', true);
 	set_default(config, 'rrm_neighbor_report', config.ieee80211k);
 	set_default(config, 'rrm_beacon_report', config.ieee80211k);
 
