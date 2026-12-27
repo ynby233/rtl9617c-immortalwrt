@@ -100,7 +100,7 @@ def plan(env):
     if not all(re.fullmatch('[a-f0-9]{40}',s) for s in hashes):
         raise ValueError('Invalid lock')
     digest=hashlib.sha256(json.dumps([refs,spec],sort_keys=True).encode())
-    for file in ['ci/common.config','ci/build.sh','ci/cache.sh','ci/apply-wfo.sh','ci/plan.py','ci/index.py']:
+    for file in ['ci/common.config','ci/build.sh','ci/profiles.py','ci/cache.sh','ci/apply-wfo.sh','ci/plan.py','ci/index.py']:
         digest.update(Path(file).read_bytes())
     ident=digest.hexdigest()
     skip=False
@@ -115,7 +115,10 @@ def plan(env):
     for branch,sha in refs.items():
         channel='Experiment' if wfo_only else 'Personal' if branch=='personal' else 'Upstream' if branch=='master' else 'Experiment'
         plans[channel]=dict(spec,source=sha,branch=src if wfo_only else branch,config=channel.lower(),tag=tag,ci=env['GITHUB_SHA'],fingerprint=ident)
-        for b in targets:matrix.append(dict(device=b,channel=channel,sha=sha))
+        if kind == 'image' and len(targets) > 1 and channel in ('Personal', 'Upstream') and not revision:
+            matrix.append(dict(device='all' if batch else 'both',channel=channel,sha=sha))
+        else:
+            for b in targets:matrix.append(dict(device=b,channel=channel,sha=sha))
     return dict(plans=plans,matrix=matrix,tag=tag,skip=skip,key=key)
 
 

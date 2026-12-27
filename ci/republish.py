@@ -19,10 +19,11 @@ def source_run(run_id):
             'Expected a failed release batch from this repository')
     jobs = index.api(path + '/jobs?per_page=100')['jobs']
     results = {job['name']: job['conclusion'] for job in jobs}
-    required = {f'{channel} · {board}' for channel in index.CHANNELS for board in index.BOARDS}
-    require(results.get('release') == 'failure' and results.get('plan') == 'success'
-            and all(results.get(name) == 'success' for name in required),
-            'All six builds must have succeeded and publication must have failed')
+    batches = [('all',), index.BOARDS]
+    complete = any(all(results.get(f'{channel} · {board}') == 'success'
+                       for channel in index.CHANNELS for board in boards) for boards in batches)
+    require(results.get('release') == 'failure' and results.get('plan') == 'success' and complete,
+            'All three boards on both channels must have built before publication failed')
     return run
 
 

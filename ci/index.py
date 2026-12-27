@@ -76,7 +76,17 @@ def prepare(folder, tag, plans):
                 manifest=next(src.glob('*.manifest')).read_text()
                 config=(src/'full.config').read_text().splitlines()
                 profile=board_name(device).replace(',','_').replace('-','_')
-                require(f'CONFIG_TARGET_taurus_generic_DEVICE_{profile}=y' in config,'Wrong Taurus profile: '+device)
+                if 'CONFIG_TARGET_MULTI_PROFILE=y' in config:
+                    require('CONFIG_TARGET_PER_DEVICE_ROOTFS=y' in config and
+                            f'CONFIG_TARGET_DEVICE_taurus_generic_DEVICE_{profile}=y' in config,
+                            'Missing isolated Taurus profile: '+device)
+                    profiles = json.loads((src/'profiles.json').read_text())['profiles']
+                    require(set(profiles)=={profile} and profiles[profile]['supported_devices']==[board_name(device)],
+                            'Wrong image metadata: '+device)
+                    if channel=='Personal':
+                        require((src/'tyf-build').read_text().split()[0]==device,'Wrong OTA board')
+                else:
+                    require(f'CONFIG_TARGET_taurus_generic_DEVICE_{profile}=y' in config,'Wrong Taurus profile: '+device)
                 modules=(src/'submodules.txt').read_text()
                 for path,part in lock['components'].items():
                     require(f"{part['sha']} {path} " in modules, 'Incorrect submodule '+part['url'])

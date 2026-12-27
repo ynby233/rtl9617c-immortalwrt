@@ -8,7 +8,7 @@ export CCACHE_COMPRESS=1 CCACHE_COMPRESSLEVEL=6 CCACHE_COMPILERCHECK=content
 export SCCACHE_DIR="$PWD/.sccache" SCCACHE_CACHE_SIZE=400M SCCACHE_SERVER_UDS="$PWD/tmp/sccache.sock"
 case "$DEVICE" in
   fpga) board=tianyi_tyfza1_4ge; family=tyfza1 ;;
-  asic) board=tianyi_tyfza1_4ge_asic; family=tyfza1 ;;
+  asic|both|all) board=tianyi_tyfza1_4ge_asic; family=tyfza1 ;;
   pt1570-h10-ct) board=youhua_pt1570_h10_ct_2p5g; family=pt1570 ;;
   *) echo "unsupported device $DEVICE" >&2; exit 2 ;;
 esac
@@ -111,11 +111,22 @@ RUST
     printf '# CONFIG_PACKAGE_%s is not set\n' luci-app-fttr openwrt-fttr kmod-tyfza1-cane-fpga >> .config
   fi
   profile="CONFIG_TARGET_${target}_generic_DEVICE_${board}=y"
-  echo "$profile" >> .config
-  if [[ $(jq -r .config <<<"$PLAN") == personal ]]; then
-    bash tyfza1/install.sh "$DEVICE" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+  if [[ $DEVICE == all || $DEVICE == both ]]; then
+    [[ $MODE == image && $target == taurus ]]
+    if [[ $CHANNEL == Personal ]]; then
+      bash tyfza1/install.sh asic "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+      mv "$root/out/asic/patches" "$out/"
+      rm files/etc/tyf-build
+    fi
+    python3 "$root/ci/profiles.py" configure
+    profile=CONFIG_TARGET_PER_DEVICE_ROOTFS=y
+  else
+    echo "$profile" >> .config
+    if [[ $CHANNEL == Personal ]]; then
+      bash tyfza1/install.sh "$DEVICE" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+    fi
   fi
-  echo CONFIG_DEVEL=y >> .config
+  printf '\nCONFIG_DEVEL=y\n' >> .config
   if [[ -f include/rust-package.mk && -f tools/rust/Makefile ]]; then
     cat >> .config <<'RUST'
 CONFIG_RUST_TOOLCHAINOPTS=y
@@ -155,9 +166,13 @@ RUST
       git -C feeds/rtl9617c/openwrt-fttr apply --reverse --check "$patch"
     done
   fi
-  for p in "${required[@]}"; do
-    grep -qx "CONFIG_PACKAGE_${p}=y" .config || { echo "::error::Missing config for $p"; exit 1; }
-  done
+  if [[ $DEVICE == all || $DEVICE == both ]]; then
+    python3 "$root/ci/profiles.py" check "${required[@]}"
+  else
+    for p in "${required[@]}"; do
+      grep -qx "CONFIG_PACKAGE_${p}=y" .config || { echo "::error::Missing config for $p"; exit 1; }
+    done
+  fi
   cp feeds.conf "$out/feeds.lock"
   ./scripts/diffconfig.sh > "$out/seed.config"
   exit 0
@@ -176,6 +191,14 @@ if [[ $MODE == image ]]; then
   if ! make -j"$jobs"; then
     echo '::warning::Parallel build failed. Retrying serially with verbose logs.'
     make -j1 V=s
+  fi
+  if [[ $DEVICE == all || $DEVICE == both ]]; then
+    python3 "$root/ci/profiles.py" collect "${required[@]}"
+    for dir in "$root"/out/{asic,fpga,pt1570-h10-ct}; do
+      [[ -d $dir ]] || continue
+      (cd "$dir"; find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
+    done
+    exit 0
   fi
   folder=bin/targets/$target/generic
   shopt -s nullglob

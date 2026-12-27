@@ -2,6 +2,10 @@ name: Verify firmware artifacts
 on:
   workflow_dispatch:
     inputs:
+      profiles:
+        type: boolean
+        description: Resolve both channels and validate all three board profiles without compiling firmware
+        default: false
       run_id:
         type: string
         description: Completed six-image build ID (empty to lint only)
@@ -14,6 +18,10 @@ jobs:
     if: github.repository == 'ynby233/rtl9617c-immortalwrt' && github.ref == 'refs/heads/ci'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.resolve.outputs.matrix }}
+      plans: ${{ steps.resolve.outputs.plans }}
+      tag: ${{ steps.resolve.outputs.tag }}
     env:
       BUILD_ID: ${{ inputs.run_id }}
     steps:
@@ -27,6 +35,22 @@ jobs:
           ./actionlint -shellcheck= -pyflakes=
           python3 -m compileall -q ci
           for script in ci/*.sh; do bash -n "$script"; done
+      - name: Resolve shared profiles
+        id: resolve
+        if: inputs.profiles
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE: release
+          DEVICE: both
+          MODE: image
+        run: |
+          python3 ci/plan.py
+          python3 - "$GITHUB_OUTPUT" <<'PY'
+          import json, sys
+          with open(sys.argv[1]) as f:
+              values = dict(line.rstrip().split('=', 1) for line in f)
+          assert [(job['channel'], job['device']) for job in json.loads(values['matrix'])] == [('Upstream', 'all'), ('Personal', 'all')]
+          PY
       - name: Check source run
         if: inputs.run_id != ''
         env:
@@ -45,3 +69,31 @@ jobs:
       - name: Rehearse packaging and validate update manifests without publishing
         if: inputs.run_id != ''
         run: python3 ci/verify.py
+  profiles:
+    needs: verify
+    if: inputs.profiles
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.verify.outputs.matrix) }}
+    env:
+      MODE: image
+      DEVICE: ${{ matrix.device }}
+      CHANNEL: ${{ matrix.channel }}
+      PLAN: ${{ toJSON(fromJSON(needs.verify.outputs.plans)[matrix.channel]) }}
+      TYF_STAMP: ${{ needs.verify.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v6
+        with: {persist-credentials: false}
+      - uses: actions/checkout@v6
+        with:
+          repository: ${{ matrix.channel == 'Upstream' && 'crysister/rtl9617c-immortalwrt' || github.repository }}
+          ref: ${{ matrix.sha }}
+          path: src
+          persist-credentials: false
+      - name: Validate profile selection and package isolation
+        run: |
+          bash ci/build.sh config
+          grep -E '^CONFIG_(TARGET_DEVICE|PACKAGE_.*(fttr|cane-fpga))' src/.config

@@ -208,9 +208,26 @@ jobs:
           overwrite: true
           retention-days: 10
       - uses: actions/upload-artifact@v6
+        if: matrix.device == 'all' || matrix.device == 'both' || matrix.device == 'asic'
         with:
-          name: result-${{ matrix.channel }}-${{ matrix.device }}
-          path: out/${{ matrix.device }}/
+          name: result-${{ matrix.channel }}-asic
+          path: out/asic/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+      - uses: actions/upload-artifact@v6
+        if: matrix.device == 'all' || matrix.device == 'both' || matrix.device == 'fpga'
+        with:
+          name: result-${{ matrix.channel }}-fpga
+          path: out/fpga/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+      - uses: actions/upload-artifact@v6
+        if: matrix.device == 'all' || matrix.device == 'pt1570-h10-ct'
+        with:
+          name: result-${{ matrix.channel }}-pt1570-h10-ct
+          path: out/pt1570-h10-ct/
           if-no-files-found: error
           overwrite: true
           retention-days: 14
