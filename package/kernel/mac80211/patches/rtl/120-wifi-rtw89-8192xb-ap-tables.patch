@@ -8,7 +8,7 @@ Signed-off-by: lyq1996 <lyq123233@163.com>
 
 diff --git a/drivers/net/wireless/realtek/rtw89/rtw8192xb_table_ap.c b/drivers/net/wireless/realtek/rtw89/rtw8192xb_table_ap.c
 new file mode 100644
-index 0000000..73567c2
+index 0000000..9c228c6
 --- /dev/null
 +++ b/drivers/net/wireless/realtek/rtw89/rtw8192xb_table_ap.c
 @@ -0,0 +1,18264 @@

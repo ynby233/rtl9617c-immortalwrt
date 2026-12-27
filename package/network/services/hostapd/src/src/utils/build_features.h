@@ -63,6 +63,10 @@ static inline int has_feature(const char *feat)
 	if (!strcmp(feat, "mesh"))
 		return 1;
 #endif
+#ifdef CONFIG_WNM_AP
+	if (!strcmp(feat, "wnm"))
+		return 1;
+#endif
 #ifdef CONFIG_DPP
 	if (!strcmp(feat, "dpp"))
 		return 1;
