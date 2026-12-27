@@ -19,9 +19,9 @@ on:
         default: release
         required: true
       device:
-        description: Select both for the two TYFZA1 boards or the complete release or a single artifact target
+        description: 'both = TYFZA1 pair (or release batch), all = three boards on personal or master, otherwise one board'
         type: choice
-        options: [both, asic, fpga, pt1570-h10-ct]
+        options: [both, all, asic, fpga, pt1570-h10-ct]
       mode:
         description: 'image = firmware, wifi = drivers + WFO, wfo = WFO + PE, pe = radio only, fttr = TYFZA1 tools and packages. Use personal for tests.'
         type: choice

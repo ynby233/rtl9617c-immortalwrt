@@ -21,8 +21,10 @@ def plan(env):
     batch = src == 'release'
     if not re.fullmatch(r'release|master|personal|(?:experimental|fix)/[A-Za-z0-9_-]+|wfo/experimental/[A-Za-z0-9_-]+', src):
         raise ValueError('Invalid source')
-    if dev not in ('asic','fpga','pt1570-h10-ct','both') or kind not in ('image','wifi','wfo','pe','fttr'):
+    if dev not in ('asic','fpga','pt1570-h10-ct','both','all') or kind not in ('image','wifi','wfo','pe','fttr'):
         raise ValueError('Invalid target')
+    if dev == 'all' and (src not in ('personal','master') or kind != 'image' or revision):
+        raise ValueError('all requires a current personal or master image build')
     if kind == 'fttr' and (dev == 'pt1570-h10-ct' or src.startswith('wfo/')):
         raise ValueError('FTTR requires a TYFZA1 firmware source')
     if batch and (dev != 'both' or kind != 'image' or revision):
@@ -33,9 +35,7 @@ def plan(env):
     created = datetime.fromisoformat(run['created_at'].replace('Z','+00:00')).astimezone(timezone(timedelta(hours=8)))
     stamp = created.strftime('%Y%m%d-%H%M')
     tag = stamp
-    targets = ['asic','fpga'] if dev == 'both' else [dev]
-    if batch:
-        targets.append('pt1570-h10-ct')
+    targets = ['asic','fpga','pt1570-h10-ct'] if batch or dev == 'all' else ['asic','fpga'] if dev == 'both' else [dev]
     wfo_only = src.startswith('wfo/')
     channels = ['master','personal'] if batch else ['master' if wfo_only else src]
     refs = {k:api(f'{repo}/commits/{revision or k}')['sha'] for k in channels}
@@ -116,7 +116,7 @@ def plan(env):
         channel='Experiment' if wfo_only else 'Personal' if branch=='personal' else 'Upstream' if branch=='master' else 'Experiment'
         plans[channel]=dict(spec,source=sha,branch=src if wfo_only else branch,config=channel.lower(),tag=tag,ci=env['GITHUB_SHA'],fingerprint=ident)
         if kind == 'image' and len(targets) > 1 and channel in ('Personal', 'Upstream') and not revision:
-            matrix.append(dict(device='all' if batch else 'both',channel=channel,sha=sha))
+            matrix.append(dict(device='all' if batch else dev,channel=channel,sha=sha))
         else:
             for b in targets:matrix.append(dict(device=b,channel=channel,sha=sha))
     return dict(plans=plans,matrix=matrix,tag=tag,skip=skip,key=key)
