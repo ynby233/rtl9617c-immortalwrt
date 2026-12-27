@@ -241,7 +241,9 @@ int rtl9617c_ni_wifi_radio_attach(struct device *dev, unsigned int slot,
 
 	uplink = dmam_alloc_coherent(ni->dev, RTL_WIFI_UPLINK_DMA_BYTES,
 				     &uplink_dma, GFP_KERNEL);
-	if (!uplink || upper_32_bits(uplink_dma + RTL_WIFI_UPLINK_DMA_BYTES - 1)) {
+	if (!uplink ||
+	    upper_32_bits(uplink_dma + RTL_WIFI_UPLINK_DMA_BYTES - 1) ||
+	    (u64)uplink_dma + RTL_WIFI_UPLINK_DMA_BYTES > 0x20000000ULL) {
 		if (uplink)
 			dmam_free_coherent(ni->dev, RTL_WIFI_UPLINK_DMA_BYTES,
 					   uplink, uplink_dma);

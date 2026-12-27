@@ -107,6 +107,37 @@ static unsigned int wifi_ingress(void *private, struct sk_buff *skb,
 		return NF_ACCEPT;
 	}
 
+	if (!skb_shared(skb) && !skb_cloned(skb) &&
+	    skb_mac_header(skb) == skb->data - ETH_HLEN &&
+	    skb_headroom(skb) >= ETH_HLEN + VLAN_HLEN) {
+		__be16 orig_proto = skb->protocol;
+		__be16 vlan_proto = skb->vlan_proto;
+		u16 vlan_tci = skb_vlan_tag_get(skb);
+		unsigned int orig_mac_len = skb->mac_len;
+		struct vlan_ethhdr *veth;
+
+		skb_push(skb, ETH_HLEN + VLAN_HLEN);
+		memmove(skb->data, skb->data + VLAN_HLEN, 2 * ETH_ALEN);
+		veth = (struct vlan_ethhdr *)skb->data;
+		veth->h_vlan_proto = vlan_proto;
+		veth->h_vlan_TCI = htons(vlan_tci);
+		skb_reset_mac_header(skb);
+		__vlan_hwaccel_clear_tag(skb);
+		skb->protocol = vlan_proto;
+
+		ret = rtl9617c_ni_wifi_lookup(ni, skb, port->id);
+		if (!ret)
+			return NF_STOLEN;
+
+		memmove(skb->data + VLAN_HLEN, skb->data, 2 * ETH_ALEN);
+		skb_pull(skb, ETH_HLEN + VLAN_HLEN);
+		skb_set_mac_header(skb, -ETH_HLEN);
+		skb->mac_len = orig_mac_len;
+		skb->protocol = orig_proto;
+		__vlan_hwaccel_put_tag(skb, vlan_proto, vlan_tci);
+		return NF_ACCEPT;
+	}
+
 	copy = skb_copy_expand(skb, ETH_HLEN + VLAN_HLEN, 0, GFP_ATOMIC);
 	if (!copy)
 		return NF_ACCEPT;
@@ -265,7 +296,7 @@ static int wifi_event(struct notifier_block *notifier, unsigned long event,
 		port = wifi_port(netdev);
 		if (port)
 			wifi_del(port);
-		if (event == NETDEV_UNREGISTER ||
+		if (event == NETDEV_DOWN || event == NETDEV_UNREGISTER ||
 		    (event == NETDEV_UP && !wifi_port(netdev)))
 			rtl9617c_ni_fe_remove_port(ni, netdev);
 	} else if (supported && (event == NETDEV_REGISTER || event == NETDEV_UP)) {

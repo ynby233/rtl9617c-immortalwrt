@@ -1,0 +1,216 @@
+From: crysister <37686966+crysister@users.noreply.github.com>
+Subject: [PATCH] mrib: keep active MFC routes alive via SIOCGETSGCNT and mrib_refresh
+
+mrib_clean() previously deleted every MFC route unconditionally after
+MRIB_DEFAULT_LIFETIME (125s), even while downstream subscribers remained
+active and packets were actively flowing (including hardware-offloaded
+flows whose counters are fed back into mr_mfc by L3FE). Deleting an
+active MFC entry triggers FIB_EVENT_ENTRY_DEL and tears down hardware
+multicast offload every 125s, forcing slow-path NOCACHE re-learning.
+
+Fix this by:
+1. Polling SIOCGETSGCNT / SIOCGETSGCNT_IN6 in mrib_clean() when a route
+   reaches valid_until: if downstream subscribers still match the route
+   and its packet counter has advanced since the last check, renew
+   valid_until in place without deleting or recreating the kernel MFC.
+   Idle sources (zero packet progress) and unsubscribed routes still
+   expire after 125s as before, and explicit mrib_flush() (valid_until=0)
+   still deletes immediately.
+2. Extending valid_until, refreshing the packet counter snapshot, and
+   re-arming the interface timer in mrib_refresh() whenever active
+   downlink filters remain, and re-arming the timer consistently in
+   mrib_notify_newsource() and mrib_drop_other_route().
+
+--- a/src/mrib.c
++++ b/src/mrib.c
+@@ -45,6 +45,8 @@
+ 	struct in6_addr group;
+ 	struct in6_addr source;
+ 	omgp_time_t valid_until;
++	unsigned long pktcnt;
++	bool has_pktcnt;
+ };
+ 
+ struct mrib_iface {
+@@ -143,24 +145,82 @@
+ }
+ 
+ 
+-// We have no way of knowing when a source disappears, so we delete multicast routes from time to time
++// Read kernel/offload packet counter for a multicast (S,G) route
++static bool mrib_get_pktcnt(const struct in6_addr *group,
++		const struct in6_addr *source, unsigned long *pktcnt)
++{
++	if (IN6_IS_ADDR_V4MAPPED(group)) {
++		struct sioc_sg_req req = {};
++		mrib_unmap(&req.src, source);
++		mrib_unmap(&req.grp, group);
++		if (mrt_fd.fd >= 0 && ioctl(mrt_fd.fd, SIOCGETSGCNT, &req) == 0) {
++			*pktcnt = req.pktcnt;
++			return true;
++		}
++	} else {
++		struct sioc_sg_req6 req = {
++			.src = { .sin6_family = AF_INET6, .sin6_addr = *source },
++			.grp = { .sin6_family = AF_INET6, .sin6_addr = *group },
++		};
++		if (mrt6_fd.fd >= 0 && ioctl(mrt6_fd.fd, SIOCGETSGCNT_IN6, &req) == 0) {
++			*pktcnt = req.pktcnt;
++			return true;
++		}
++	}
++	return false;
++}
++
++static void mrib_rearm_timer(struct mrib_iface *iface, omgp_time_t now)
++{
++	if (list_empty(&iface->routes)) {
++		uloop_timeout_cancel(&iface->timer);
++		return;
++	}
++
++	struct mrib_route *first = list_first_entry(&iface->routes, struct mrib_route, head);
++	omgp_time_t delay = (first->valid_until > now) ? (first->valid_until - now) : 0;
++	uloop_timeout_set(&iface->timer, delay);
++}
++
++static mrib_filter mrib_route_filter(struct mrib_iface *iface,
++		const struct in6_addr *group, const struct in6_addr *source);
++
++// Expire inactive multicast routes while keeping active subscribed routes alive
++// when kernel or hardware-offload packet counters continue advancing.
+ static void mrib_clean(struct uloop_timeout *t)
+ {
+ 	struct mrib_iface *iface = container_of(t, struct mrib_iface, timer);
+ 	omgp_time_t now = omgp_time();
++	bool teardown = list_empty(&iface->users) && list_empty(&iface->queriers);
++	LIST_HEAD(renewed);
+ 	uloop_timeout_cancel(t);
+ 
+ 	struct mrib_route *c, *n;
+ 	list_for_each_entry_safe(c, n, &iface->routes, head) {
+-		if (c->valid_until <= now || (list_empty(&iface->users) && list_empty(&iface->queriers))) {
+-			mrib_set(&c->group, &c->source, iface, 0, 1);
+-			list_del(&c->head);
+-			free(c);
+-		} else {
+-			uloop_timeout_set(t, c->valid_until - now);
++		if (c->valid_until > now && !teardown)
+ 			break;
++
++		if (!teardown && c->valid_until > 0) {
++			mrib_filter filter = mrib_route_filter(iface, &c->group, &c->source);
++			unsigned long pktcnt = 0;
++			bool got_cnt = filter && mrib_get_pktcnt(&c->group, &c->source, &pktcnt);
++
++			if (got_cnt && (!c->has_pktcnt || pktcnt != c->pktcnt)) {
++				c->pktcnt = pktcnt;
++				c->has_pktcnt = true;
++				c->valid_until = now + MRIB_DEFAULT_LIFETIME * OMGP_TIME_PER_SECOND;
++				list_move_tail(&c->head, &renewed);
++				continue;
++			}
+ 		}
++
++		mrib_set(&c->group, &c->source, iface, 0, 1);
++		list_del(&c->head);
++		free(c);
+ 	}
++
++	list_splice_tail(&renewed, &iface->routes);
++	mrib_rearm_timer(iface, now);
+ }
+ 
+ 
+@@ -205,6 +265,8 @@
+ 		if (!other->ifindex || other == keep)
+ 			continue;
+ 
++		omgp_time_t now = omgp_time();
++		bool removed = false;
+ 		struct mrib_route *c, *n;
+ 		list_for_each_entry_safe(c, n, &other->routes, head) {
+ 			if (IN6_ARE_ADDR_EQUAL(&c->group, group) &&
+@@ -212,8 +274,11 @@
+ 				mrib_set(&c->group, &c->source, other, 0, true);
+ 				list_del(&c->head);
+ 				free(c);
++				removed = true;
+ 			}
+ 		}
++		if (removed)
++			mrib_rearm_timer(other, now);
+ 	}
+ }
+ 
+@@ -234,7 +299,8 @@
+ 	L_DEBUG("%s: detected new multicast source %s for %s on %d",
+ 			__FUNCTION__, sourcebuf, groupbuf, iface->ifindex);
+ 
+-	omgp_time_t valid_until = omgp_time() + MRIB_DEFAULT_LIFETIME * OMGP_TIME_PER_SECOND;
++	omgp_time_t now = omgp_time();
++	omgp_time_t valid_until = now + MRIB_DEFAULT_LIFETIME * OMGP_TIME_PER_SECOND;
+ 	struct mrib_route *route;
+ 	list_for_each_entry(route, &iface->routes, head) {
+ 		if (IN6_ARE_ADDR_EQUAL(&route->group, group) &&
+@@ -242,6 +308,8 @@
+ 			route->valid_until = valid_until;
+ 			list_move_tail(&route->head, &iface->routes);
+ 			mrib_set(group, source, iface, filter, 0);
++			route->has_pktcnt = mrib_get_pktcnt(group, source, &route->pktcnt);
++			mrib_rearm_timer(iface, now);
+ 			return;
+ 		}
+ 	}
+@@ -251,12 +319,13 @@
+ 		route->group = *group;
+ 		route->source = *source;
+ 		route->valid_until = valid_until;
+-
+-		if (list_empty(&iface->routes))
+-			uloop_timeout_set(&iface->timer, MRIB_DEFAULT_LIFETIME * OMGP_TIME_PER_SECOND);
++		route->pktcnt = 0;
++		route->has_pktcnt = false;
+ 
+ 		list_add_tail(&route->head, &iface->routes);
+ 		mrib_set(group, source, iface, filter, 0);
++		route->has_pktcnt = mrib_get_pktcnt(group, source, &route->pktcnt);
++		mrib_rearm_timer(iface, now);
+ 	}
+ }
+ 
+@@ -792,17 +861,30 @@
+ 	if (!iface)
+ 		return -ENOENT;
+ 
++	omgp_time_t now = omgp_time();
++	omgp_time_t valid_until = now + MRIB_DEFAULT_LIFETIME * OMGP_TIME_PER_SECOND;
++	LIST_HEAD(renewed);
+ 	bool found = false;
+-	struct mrib_route *route;
+-	list_for_each_entry(route, &iface->routes, head) {
++	struct mrib_route *route, *n;
++	list_for_each_entry_safe(route, n, &iface->routes, head) {
+ 		if (!prefix_contains(group, group_plen, &route->group))
+ 			continue;
+ 
+-		mrib_set(&route->group, &route->source, iface,
+-				mrib_route_filter(iface, &route->group, &route->source), 0);
++		mrib_filter filter = mrib_route_filter(iface, &route->group, &route->source);
++		mrib_set(&route->group, &route->source, iface, filter, 0);
++		if (filter) {
++			route->valid_until = valid_until;
++			route->has_pktcnt = mrib_get_pktcnt(&route->group, &route->source, &route->pktcnt);
++			list_move_tail(&route->head, &renewed);
++		}
+ 		found = true;
+ 	}
+ 
++	if (!list_empty(&renewed)) {
++		list_splice_tail(&renewed, &iface->routes);
++		mrib_rearm_timer(iface, now);
++	}
++
+ 	return (found) ? 0 : -ENOENT;
+ }
+ 

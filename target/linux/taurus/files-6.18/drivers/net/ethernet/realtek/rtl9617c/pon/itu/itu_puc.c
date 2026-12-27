@@ -153,15 +153,28 @@ int rtl_puc_itu_configure(struct rtl9617c_pon *pon, const struct rtl_dq_io *io)
 	ret = rtl_itu_puc_queues(io);
 	if (ret)
 		return ret;
-	if (pon->mode == RTL_PON_GPON)
+	if (pon->mode == RTL_PON_GPON) {
 		rtl_gpon_puc_profile(io);
-	else
+	} else {
 		rtl_xgpon_puc_profile(io);
+		/* Stock ca-ne.ko aal_puc_init programs XGPN_PUCIF_CTRL (0x4fe0)
+		 * exclusively for XG-PON/XGS-PON (single_thread=1, timeout=0x40). */
+		if (rtl_pon_xgtc_mac_ready(pon))
+			writel(0x5040a100U, pon->mac + RTL_XGTC_4FE0);
+	}
+	/* Stock aal_puc_init programs PUC_BPCNTL with dropen=1 (BIT(4)),
+	 * bpen=0 (BIT(0)=0), and bpth=100 (0x64). */
 	rtl_pon_update(pon->mac + BACKPRESSURE, BIT(0) | BIT(4) | GENMASK(30, 16),
-		BIT(0) | (0x100 << 16));
-	rtl_pon_update(pon->mac + CONTROL, BIT(30) | BIT(26), BIT(30));
+		BIT(4) | (0x64U << 16));
+	/* Stock dal_rtl8277c_ponmac_init enables addtok_en/subtok_en/shp_en on
+	 * both CIR (0x813c) and PIR (0x8144) shapers for all PON modes, and
+	 * dal_rtl8277c_ponmac_queue_add leaves PUC_VOQDROP (0x80e0) clear. */
+	rtl_pon_update(pon->mac + CONTROL, GENMASK(30, 28) | BIT(26),
+		BIT(30) | BIT(29) | BIT(28));
 	rtl_pon_update(pon->mac + CONTROL1, GENMASK(14, 0), 20 | (20 << 5) | (20 << 10));
-	rtl_pon_update(pon->mac + CONTROL2, BIT(26) | GENMASK(4, 0), BIT(26) | 20);
+	rtl_pon_update(pon->mac + CONTROL2, GENMASK(26, 24) | GENMASK(4, 0),
+		BIT(26) | BIT(25) | BIT(24) | 20);
+	rtl_pon_update(pon->mac + RTL_PUC_80E0, GENMASK(7, 0) | BIT(31), 0);
 	/* Hardware initialization owns OMCC queues0..7; leave their buckets intact. */
 	ret = rtl_puc_token_buckets(pon, 8);
 	if (ret)

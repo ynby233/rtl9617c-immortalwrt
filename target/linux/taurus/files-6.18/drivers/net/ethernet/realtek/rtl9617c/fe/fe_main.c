@@ -3115,7 +3115,8 @@ static int rtl_fe_police_bind(struct rtl_fe *fe, struct rtl_fe_rule *data,
 		flow->pol_bound = true;
 		return 0;
 	}
-	if (!fe->te || data->kind == RTL_FE_RULE_BRIDGE || data->action.bridge)
+	if (!fe->te || data->kind == RTL_FE_RULE_BRIDGE ||
+	    data->action.bridge || data->action.mcast)
 		return 0;
 	return rtl_fe_hostpol_bind(fe, data, flow);
 }
@@ -3479,6 +3480,7 @@ int rtl_fe_install(struct rtl_fe_port *port, struct rtl_fe_rule *data,
 	flow->hash_index = index;
 	flow->crc16 = crc16;
 	flow->kind = data->kind;
+	flow->bridge_action = !!data->action.bridge;
 	flow->input = data->input;
 	flow->output = data->output;
 	flow->binding = data->binding;
@@ -3556,7 +3558,7 @@ int rtl_fe_install(struct rtl_fe_port *port, struct rtl_fe_rule *data,
 
 	/* Host Policing fallback for L3 flows without an explicit police action. */
 	if (!flow->pol_owned && fe->te && data->kind != RTL_FE_RULE_BRIDGE &&
-	    !data->action.mcast) {
+	    !data->action.bridge && !data->action.mcast) {
 		if (data->hostpol_resolved) {
 			if (data->hostpol_found)
 				ether_addr_copy(data->source,
@@ -3605,7 +3607,9 @@ int rtl_fe_install(struct rtl_fe_port *port, struct rtl_fe_rule *data,
 		data->action.pop_l3_chk_ecn = true;
 	}
 	data->action.mirror = READ_ONCE(fe->mirror_enabled) &&
-			      !READ_ONCE(fe->mirror_selective);
+			      !READ_ONCE(fe->mirror_selective) &&
+			      data->kind != RTL_FE_RULE_BRIDGE &&
+			      !data->action.bridge;
 	flow->mirror_flow = data->action.mirror;
 	flow->deep_queue = !data->action.mcast &&
 			   (data->action.deep_queue || data->action.gem_set);
@@ -4119,8 +4123,9 @@ int rtl_fe_wifi_peer_route(struct rtl_fe *fe, struct net_device *netdev,
 	u32 words[RTL_FE_ACTION_MAX_WORDS];
 	struct rtl_fe_wifi_peer *peer;
 	struct rtl_fe_port *port;
-	struct rtl_fe_flow *flow;
+	struct rtl_fe_flow *flow, *next;
 	__le32 *slot;
+	bool mcast_invalidate = false;
 	int ret = 0;
 
 	if (!fe)
@@ -4142,32 +4147,48 @@ int rtl_fe_wifi_peer_route(struct rtl_fe *fe, struct net_device *netdev,
 		peer->port = port;
 		ether_addr_copy(peer->address, address);
 		list_add_tail(&peer->list, &fe->wifi_peers);
+		mcast_invalidate = true;
 	}
-	if (destination)
+	if (destination) {
+		if (peer->destination != destination)
+			mcast_invalidate = true;
 		peer->destination = destination;
-	list_for_each_entry(flow, &fe->flows, list) {
-		if (!flow->installed || flow->deleting || flow->mcast || flow->output != port ||
+	} else if (peer) {
+		mcast_invalidate = true;
+	}
+	list_for_each_entry_safe(flow, next, &fe->flows, list) {
+		int err;
+
+		if (!flow->installed || flow->deleting || flow->mcast ||
+		    flow->output != port ||
 		    (!rtl_fe_wifi_port_routed(port) &&
 		     !ether_addr_equal(flow->destination, address)))
 			continue;
-		ret = rtl_fe_age_write(fe, flow->hash_index, 0);
-		if (ret)
-			goto unlock;
-		ret = rtl_fe_cache_command(fe, flow->hash_index, flow->crc16, 1);
-		if (ret)
-			goto unlock;
-		slot = (__le32 *)(fe->memory + RTL_FE_ACTION_OFFSET +
-				  flow->hash_index * RTL_FE_ACTION_BYTES);
-		memcpy(words, slot, sizeof(words));
-		rtl_fe_action_set_mode(words, RTL_FE_MCGID,
-				       destination ? destination :
-						     port->destination,
-				       fe->napt6_active);
-		memcpy(slot, words, sizeof(words));
-		dma_wmb();
-		ret = rtl_fe_age_write(fe, flow->hash_index, 1);
-		if (ret)
-			goto unlock;
+		err = rtl_fe_age_write(fe, flow->hash_index, 0);
+		if (!err)
+			err = rtl_fe_cache_command(fe, flow->hash_index,
+						   flow->crc16, 1);
+		if (!err) {
+			slot = (__le32 *)(fe->memory + RTL_FE_ACTION_OFFSET +
+					  flow->hash_index *
+					  RTL_FE_ACTION_BYTES);
+			memcpy(words, slot, sizeof(words));
+			rtl_fe_action_set_mode(words, RTL_FE_MCGID,
+					       destination ? destination :
+							     port->destination,
+					       fe->napt6_active);
+			memcpy(slot, words, sizeof(words));
+			dma_wmb();
+			err = rtl_fe_age_write(fe, flow->hash_index, 1);
+		}
+		if (err) {
+			int del_err = rtl_fe_delete(fe, flow);
+
+			if (del_err)
+				fe->error = del_err;
+			if (!ret)
+				ret = err;
+		}
 	}
 	if (!destination && peer) {
 		list_del(&peer->list);
@@ -4175,6 +4196,8 @@ int rtl_fe_wifi_peer_route(struct rtl_fe *fe, struct net_device *netdev,
 	}
 unlock:
 	mutex_unlock(&fe->lock);
+	if (mcast_invalidate)
+		rtl_fe_mcast_l3_invalidate(fe, false);
 	return ret;
 }
 
@@ -4371,7 +4394,8 @@ static int rtl_fe_hostpol_rebind_flow(struct rtl_fe *fe,
 	int ret;
 
 	if (!flow->published || flow->deleting ||
-	    flow->kind == RTL_FE_RULE_BRIDGE || flow->pol_owned || !fe->te)
+	    flow->kind == RTL_FE_RULE_BRIDGE || flow->bridge_action ||
+	    flow->mcast || flow->pol_owned || !fe->te)
 		return 0;
 
 	ret = rtl_fe_hostpol_decide(fe, flow->hostpol_source,
@@ -4716,7 +4740,7 @@ static int rtl_fe_mirror_one_flow_locked(struct rtl_fe *fe,
 	int ret;
 
 	if (!flow->published || flow->deleting ||
-	    flow->kind == RTL_FE_RULE_BRIDGE)
+	    flow->kind == RTL_FE_RULE_BRIDGE || flow->bridge_action)
 		return -EINVAL;
 	ret = rtl_fe_age_write(fe, flow->hash_index, 0);
 	if (ret)
@@ -4747,7 +4771,7 @@ static int rtl_fe_mirror_flows(struct rtl_fe *fe, bool enable)
 		bool eff = enable && (!fe->mirror_selective || flow->mirror_flow);
 
 		if (!flow->published || flow->deleting ||
-		    flow->kind == RTL_FE_RULE_BRIDGE)
+		    flow->kind == RTL_FE_RULE_BRIDGE || flow->bridge_action)
 			continue;
 		ret = rtl_fe_mirror_one_flow_locked(fe, flow, eff);
 		if (ret)
@@ -5284,6 +5308,7 @@ struct rtl_fe *rtl_fe_create(struct device *dev, struct regmap *regs,
 unregister_netdev:
 	unregister_netdevice_notifier(&fe->netdev_nb);
 stop_mcast_l3:
+	rtl_fe_mcast_stop(fe);
 	rtl_fe_bridge_stop(fe->bridge);
 	rtl_fe_mcast_l3_stop(fe->mcast_l3);
 exit_subsystems:
@@ -5318,6 +5343,7 @@ void rtl_fe_destroy(struct rtl_fe *fe)
 	debugfs_remove_recursive(fe->debugfs);
 	unregister_netdevice_notifier(&fe->netdev_nb);
 	unregister_netevent_notifier(&fe->neigh_nb);
+	rtl_fe_mcast_stop(fe);
 	rtl_fe_bridge_stop(fe->bridge);
 	rtl_fe_mcast_l3_stop(fe->mcast_l3);
 	cancel_delayed_work_sync(&fe->cleanup_work);

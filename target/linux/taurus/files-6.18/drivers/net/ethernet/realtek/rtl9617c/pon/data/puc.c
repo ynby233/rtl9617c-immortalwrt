@@ -247,8 +247,10 @@ int __rtl_pon_puc_configure(struct rtl9617c_pon *pon)
 		rtl_pon_update(pon->mac + RTL_PUC_80F8, BIT(28) | GENMASK(14, 12),
 			(pon->llid_count == 1 ? BIT(28) : 0) | (2 << 12));
 	}
+	/* Stock aal_puc_init programs PUC_BPCNTL with dropen=1 (BIT(4)),
+	 * bpen=0 (BIT(0)=0), and bpth=100 (0x64) across all PON modes. */
 	rtl_pon_update(pon->mac + BACKPRESSURE, BIT(0) | BIT(4) | GENMASK(30, 16),
-		BIT(0) | (0x100 << 16));
+		BIT(4) | (0x64U << 16));
 	rtl_pon_update(pon->mac + BTC,
 		GENMASK(5, 0) | BIT(8) | BIT(12) | BIT(25) | GENMASK(31, 27), 20 | BIT(8));
 	writel(pon->mode == RTL_PON_EPON_BI10G ? 0x0a000000 : 0x55550000, pon->mac + RTL_PUC_8230);

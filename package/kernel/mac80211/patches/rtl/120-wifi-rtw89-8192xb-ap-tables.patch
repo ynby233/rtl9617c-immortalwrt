@@ -8,10 +8,10 @@ Signed-off-by: lyq1996 <lyq123233@163.com>
 
 diff --git a/drivers/net/wireless/realtek/rtw89/rtw8192xb_table_ap.c b/drivers/net/wireless/realtek/rtw89/rtw8192xb_table_ap.c
 new file mode 100644
-index 0000000..906173d
+index 0000000..73567c2
 --- /dev/null
 +++ b/drivers/net/wireless/realtek/rtw89/rtw8192xb_table_ap.c
-@@ -0,0 +1,18388 @@
+@@ -0,0 +1,18370 @@
 +// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
 +#include "phy.h"
 +#include "reg.h"
@@ -351,11 +351,11 @@ index 0000000..906173d
 +	{0x0000442C, 0x00000000},
 +	{0x00004430, 0x00000000},
 +	{0x00004434, 0x00000000},
-+	{0x00004438, 0x59096398},
++	{0x00004438, 0x5905A2D0},
 +	{0x0000443C, 0x398668A0},
 +	{0x00004440, 0x6C100808},
 +	{0x00004444, 0x4A145344},
-+	{0x00004448, 0x0C5B008F},
++	{0x00004448, 0x0C5F00AF},
 +	{0x0000444C, 0x6E30498A},
 +	{0x00004450, 0x656E371B},
 +	{0x00004454, 0x00000F53},
@@ -1436,6 +1436,16 @@ index 0000000..906173d
 +	{0x000000F0, 0x00010050},
 +	{0x000000F4, 0x00000040},
 +	{0x000000F8, 0x20230417},
++	{0x000081AC, 0x3FC20400},
++	{0x000081B0, 0x3F914100},
++	{0x000082AC, 0x3FC20400},
++	{0x000082B0, 0x3F914100},
++	{0x000081F0, 0x0000F078},
++	{0x000082F0, 0x0000F078},
++	{0x00008158, 0x00001554},
++	{0x00008170, 0x00000540},
++	{0x00008258, 0x00001554},
++	{0x00008270, 0x00000540},
 +};
 +
 +static const struct rtw89_phy_table rtw89_8192xb_ap_rfe50_bb_table = {
@@ -2823,11 +2833,11 @@ index 0000000..906173d
 +	{0x0000442C, 0x00000000},
 +	{0x00004430, 0x00000000},
 +	{0x00004434, 0x00000000},
-+	{0x00004438, 0x59096398},
++	{0x00004438, 0x5905A2D0},
 +	{0x0000443C, 0x398668A0},
 +	{0x00004440, 0x6C100808},
 +	{0x00004444, 0x4A145344},
-+	{0x00004448, 0x0C5B008F},
++	{0x00004448, 0x0C5F00AF},
 +	{0x0000444C, 0x6E30498A},
 +	{0x00004450, 0x656E371B},
 +	{0x00004454, 0x00000F53},
@@ -5295,11 +5305,11 @@ index 0000000..906173d
 +	{0x0000442C, 0x00000000},
 +	{0x00004430, 0x00000000},
 +	{0x00004434, 0x00000000},
-+	{0x00004438, 0x59096398},
++	{0x00004438, 0x5905A2D0},
 +	{0x0000443C, 0x398668A0},
 +	{0x00004440, 0x6C100808},
 +	{0x00004444, 0x4A145344},
-+	{0x00004448, 0x0C5B008F},
++	{0x00004448, 0x0C5F00AF},
 +	{0x0000444C, 0x6E30498A},
 +	{0x00004450, 0x656E371B},
 +	{0x00004454, 0x00000F53},
@@ -7767,11 +7777,11 @@ index 0000000..906173d
 +	{0x0000442C, 0x00000000},
 +	{0x00004430, 0x00000000},
 +	{0x00004434, 0x00000000},
-+	{0x00004438, 0x59096398},
++	{0x00004438, 0x5905A2D0},
 +	{0x0000443C, 0x398668A0},
 +	{0x00004440, 0x6C100808},
 +	{0x00004444, 0x4A145344},
-+	{0x00004448, 0x0C5B008F},
++	{0x00004448, 0x0C5F00AF},
 +	{0x0000444C, 0x6E30498A},
 +	{0x00004450, 0x656E371B},
 +	{0x00004454, 0x00000F53},
@@ -18253,119 +18263,89 @@ index 0000000..906173d
 +	},
 +};
 +
-+static const s8 rtw89_8192xb_ap_rfe54_trk_5gb_n[][DELTA_SWINGIDX_SIZE] = {
-+	{
-+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-+	},
-+	{
-+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-+	},
-+	{
-+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-+	},
++extern const s8 rtw89_8192xb_txpwr_lmt_2g[RTW89_2G_BW_NUM][RTW89_NTX_NUM]
++	[RTW89_RS_LMT_NUM][RTW89_BF_NUM][RTW89_REGD_NUM][RTW89_2G_CH_NUM];
++extern const s8 rtw89_8192xb_txpwr_lmt_5g[RTW89_5G_BW_NUM][RTW89_NTX_NUM]
++	[RTW89_RS_LMT_NUM][RTW89_BF_NUM][RTW89_REGD_NUM][RTW89_5G_CH_NUM];
++extern const s8 rtw89_8192xb_txpwr_lmt_ru_2g[RTW89_RU_NUM][RTW89_NTX_NUM]
++	[RTW89_REGD_NUM][RTW89_2G_CH_NUM];
++extern const s8 rtw89_8192xb_txpwr_lmt_ru_5g[RTW89_RU_NUM][RTW89_NTX_NUM]
++	[RTW89_REGD_NUM][RTW89_5G_CH_NUM];
++extern const u8 rtw89_8192xb_tx_shape_lmt[RTW89_BAND_NUM]
++	[RTW89_RS_TX_SHAPE_NUM][RTW89_REGD_NUM];
++extern const u8 rtw89_8192xb_tx_shape_lmt_ru[RTW89_BAND_NUM][RTW89_REGD_NUM];
++
++static const struct rtw89_txpwr_byrate_cfg rtw89_8192xb_ap_rfe50_txpwr_byrate[] = {
++	{RTW89_BAND_2G, RTW89_NSS_1, RTW89_RS_CCK, 0, 4, 0x58585858},
++	{RTW89_BAND_2G, RTW89_NSS_1, RTW89_RS_OFDM, 0, 4, 0x58585858},
++	{RTW89_BAND_2G, RTW89_NSS_1, RTW89_RS_OFDM, 4, 4, 0x4E525458},
++	{RTW89_BAND_2G, RTW89_NSS_1, RTW89_RS_MCS, 0, 4, 0x58585858},
++	{RTW89_BAND_2G, RTW89_NSS_1, RTW89_RS_MCS, 4, 4, 0x4E525458},
++	{RTW89_BAND_2G, RTW89_NSS_1, RTW89_RS_MCS, 8, 4, 0x4444484A},
++	{RTW89_BAND_2G, RTW89_NSS_1, RTW89_RS_HEDCM, 0, 4, 0x58585858},
++	{RTW89_BAND_2G, RTW89_NSS_2, RTW89_RS_MCS, 0, 4, 0x58585858},
++	{RTW89_BAND_2G, RTW89_NSS_2, RTW89_RS_MCS, 4, 4, 0x4E525458},
++	{RTW89_BAND_2G, RTW89_NSS_2, RTW89_RS_MCS, 8, 4, 0x4444484A},
++	{RTW89_BAND_2G, RTW89_NSS_2, RTW89_RS_HEDCM, 0, 4, 0x58585858},
++	{RTW89_BAND_5G, RTW89_NSS_1, RTW89_RS_OFDM, 0, 4, 0x50505050},
++	{RTW89_BAND_5G, RTW89_NSS_1, RTW89_RS_OFDM, 4, 4, 0x484C5050},
++	{RTW89_BAND_5G, RTW89_NSS_1, RTW89_RS_MCS, 0, 4, 0x50505050},
++	{RTW89_BAND_5G, RTW89_NSS_1, RTW89_RS_MCS, 4, 4, 0x44484C50},
++	{RTW89_BAND_5G, RTW89_NSS_1, RTW89_RS_MCS, 8, 4, 0x34383C40},
++	{RTW89_BAND_5G, RTW89_NSS_1, RTW89_RS_HEDCM, 0, 4, 0x50505050},
++	{RTW89_BAND_5G, RTW89_NSS_2, RTW89_RS_MCS, 0, 4, 0x50505050},
++	{RTW89_BAND_5G, RTW89_NSS_2, RTW89_RS_MCS, 4, 4, 0x44484C50},
++	{RTW89_BAND_5G, RTW89_NSS_2, RTW89_RS_MCS, 8, 4, 0x34383C40},
++	{RTW89_BAND_5G, RTW89_NSS_2, RTW89_RS_HEDCM, 0, 4, 0x50505050},
 +};
 +
-+static const s8 rtw89_8192xb_ap_rfe54_trk_5gb_p[][DELTA_SWINGIDX_SIZE] = {
-+	{
-+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-+	},
-+	{
-+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-+	},
-+	{
-+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-+	},
++static const struct rtw89_txpwr_table rtw89_8192xb_ap_rfe50_byr_table = {
++	.data = rtw89_8192xb_ap_rfe50_txpwr_byrate,
++	.size = ARRAY_SIZE(rtw89_8192xb_ap_rfe50_txpwr_byrate),
++	.load = rtw89_phy_load_txpwr_byrate,
 +};
 +
-+static const s8 rtw89_8192xb_ap_rfe54_trk_5ga_n[][DELTA_SWINGIDX_SIZE] = {
-+	{
-+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
++static const struct rtw89_rfe_parms rtw89_8192xb_ap_rfe50_rfe_parms = {
++	.byr_tbl = &rtw89_8192xb_ap_rfe50_byr_table,
++	.rule_2ghz = {
++		.lmt = &rtw89_8192xb_txpwr_lmt_2g,
++		.lmt_ru = &rtw89_8192xb_txpwr_lmt_ru_2g,
 +	},
-+	{
-+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
++	.rule_5ghz = {
++		.lmt = &rtw89_8192xb_txpwr_lmt_5g,
++		.lmt_ru = &rtw89_8192xb_txpwr_lmt_ru_5g,
 +	},
-+	{
-+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-+	},
-+};
-+
-+static const s8 rtw89_8192xb_ap_rfe54_trk_5ga_p[][DELTA_SWINGIDX_SIZE] = {
-+	{
-+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-+	},
-+	{
-+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-+	},
-+	{
-+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
++	.tx_shape = {
++		.lmt = &rtw89_8192xb_tx_shape_lmt,
++		.lmt_ru = &rtw89_8192xb_tx_shape_lmt_ru,
 +	},
 +};
 +
-+static const s8 rtw89_8192xb_ap_rfe54_trk_2gb_n[DELTA_SWINGIDX_SIZE] = {
-+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
++static const s8 rtw89_8192xb_ap_2g_trk_5g_zero[3][DELTA_SWINGIDX_SIZE] = {};
++
++static const s8 rtw89_8192xb_ap_2g_trk_p[DELTA_SWINGIDX_SIZE] = {
++	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
++	0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -2,
 +};
 +
-+static const s8 rtw89_8192xb_ap_rfe54_trk_2gb_p[DELTA_SWINGIDX_SIZE] = {
-+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
++static const s8 rtw89_8192xb_ap_2g_trk_n[DELTA_SWINGIDX_SIZE] = {
++	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1,
++	-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -2, -2,
 +};
 +
-+static const s8 rtw89_8192xb_ap_rfe54_trk_2ga_n[DELTA_SWINGIDX_SIZE] = {
-+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-+};
-+
-+static const s8 rtw89_8192xb_ap_rfe54_trk_2ga_p[DELTA_SWINGIDX_SIZE] = {
-+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-+};
-+
-+static const s8 rtw89_8192xb_ap_rfe54_trk_2g_cck_b_n[DELTA_SWINGIDX_SIZE] = {
-+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-+};
-+
-+static const s8 rtw89_8192xb_ap_rfe54_trk_2g_cck_b_p[DELTA_SWINGIDX_SIZE] = {
-+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-+};
-+
-+static const s8 rtw89_8192xb_ap_rfe54_trk_2g_cck_a_n[DELTA_SWINGIDX_SIZE] = {
-+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-+};
-+
-+static const s8 rtw89_8192xb_ap_rfe54_trk_2g_cck_a_p[DELTA_SWINGIDX_SIZE] = {
-+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-+};
-+
-+static const struct rtw89_txpwr_track_cfg rtw89_8192xb_ap_rfe54_trk_cfg = {
-+	.delta_swingidx_5gb_n = rtw89_8192xb_ap_rfe54_trk_5gb_n,
-+	.delta_swingidx_5gb_p = rtw89_8192xb_ap_rfe54_trk_5gb_p,
-+	.delta_swingidx_5ga_n = rtw89_8192xb_ap_rfe54_trk_5ga_n,
-+	.delta_swingidx_5ga_p = rtw89_8192xb_ap_rfe54_trk_5ga_p,
-+	.delta_swingidx_2gb_n = rtw89_8192xb_ap_rfe54_trk_2gb_n,
-+	.delta_swingidx_2gb_p = rtw89_8192xb_ap_rfe54_trk_2gb_p,
-+	.delta_swingidx_2ga_n = rtw89_8192xb_ap_rfe54_trk_2ga_n,
-+	.delta_swingidx_2ga_p = rtw89_8192xb_ap_rfe54_trk_2ga_p,
-+	.delta_swingidx_2g_cck_b_n = rtw89_8192xb_ap_rfe54_trk_2g_cck_b_n,
-+	.delta_swingidx_2g_cck_b_p = rtw89_8192xb_ap_rfe54_trk_2g_cck_b_p,
-+	.delta_swingidx_2g_cck_a_n = rtw89_8192xb_ap_rfe54_trk_2g_cck_a_n,
-+	.delta_swingidx_2g_cck_a_p = rtw89_8192xb_ap_rfe54_trk_2g_cck_a_p,
++static const struct rtw89_txpwr_track_cfg rtw89_8192xb_ap_2g_trk_cfg = {
++	.delta_swingidx_5gb_n = rtw89_8192xb_ap_2g_trk_5g_zero,
++	.delta_swingidx_5gb_p = rtw89_8192xb_ap_2g_trk_5g_zero,
++	.delta_swingidx_5ga_n = rtw89_8192xb_ap_2g_trk_5g_zero,
++	.delta_swingidx_5ga_p = rtw89_8192xb_ap_2g_trk_5g_zero,
++	.delta_swingidx_2gb_n = rtw89_8192xb_ap_2g_trk_n,
++	.delta_swingidx_2gb_p = rtw89_8192xb_ap_2g_trk_p,
++	.delta_swingidx_2ga_n = rtw89_8192xb_ap_2g_trk_n,
++	.delta_swingidx_2ga_p = rtw89_8192xb_ap_2g_trk_p,
++	.delta_swingidx_2g_cck_b_n = rtw89_8192xb_ap_2g_trk_n,
++	.delta_swingidx_2g_cck_b_p = rtw89_8192xb_ap_2g_trk_p,
++	.delta_swingidx_2g_cck_a_n = rtw89_8192xb_ap_2g_trk_n,
++	.delta_swingidx_2g_cck_a_p = rtw89_8192xb_ap_2g_trk_p,
 +};
 +
 +const struct rtw89_phy_rfe_table_set rtw89_8192xb_ap_rfe_tables[4] = {
@@ -18375,6 +18355,8 @@ index 0000000..906173d
 +		.bb_gain_table	= &rtw89_8192xb_ap_rfe50_bb_gain_table,
 +		.rf_table	= {&rtw89_8192xb_ap_rfe50_radioa_table,
 +				   &rtw89_8192xb_ap_rfe50_radiob_table},
++		.rfe_parms	= &rtw89_8192xb_ap_rfe50_rfe_parms,
++		.trk_cfg	= &rtw89_8192xb_ap_2g_trk_cfg,
 +	},
 +	{
 +		.rfe_type	= 51,
@@ -18397,6 +18379,6 @@ index 0000000..906173d
 +		.rf_table	= {&rtw89_8192xb_ap_rfe54_radioa_table,
 +				   &rtw89_8192xb_ap_rfe54_radiob_table},
 +		.rfe_parms	= &rtw89_8192xb_ap_rfe54_rfe_parms,
-+		.trk_cfg	= &rtw89_8192xb_ap_rfe54_trk_cfg,
++		.trk_cfg	= &rtw89_8192xb_ap_2g_trk_cfg,
 +	},
 +};

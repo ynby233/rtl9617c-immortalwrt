@@ -13,9 +13,11 @@ diff --git a/drivers/net/wireless/realtek/rtw89/cam.c b/drivers/net/wireless/rea
 index 7c62ece..6f56223 100644
 --- a/drivers/net/wireless/realtek/rtw89/cam.c
 +++ b/drivers/net/wireless/realtek/rtw89/cam.c
-@@ -515,6 +515,7 @@ int rtw89_cam_sec_key_add(struct rtw89_dev *rtwdev,
+@@ -515,6 +515,9 @@ int rtw89_cam_sec_key_add(struct rtw89_dev *rtwdev,
  		break;
  	case WLAN_CIPHER_SUITE_AES_CMAC:
++		if (vif->type == NL80211_IFTYPE_AP)
++			return -EOPNOTSUPP;
  		hw_key_type = RTW89_SEC_KEY_TYPE_BIP_CCMP128;
 +		key->flags |= IEEE80211_KEY_FLAG_GENERATE_MMIE;
  		break;
