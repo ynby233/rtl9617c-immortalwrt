@@ -11,10 +11,10 @@ beacon packet polling by the beacon interval.
 Signed-off-by: lyq1996 <lyq123233@163.com>
 
 diff --git a/drivers/net/wireless/realtek/rtw89/core.c b/drivers/net/wireless/realtek/rtw89/core.c
-index 6a67a31..d892b72 100644
+index 5c89bad..22909d6 100644
 --- a/drivers/net/wireless/realtek/rtw89/core.c
 +++ b/drivers/net/wireless/realtek/rtw89/core.c
-@@ -1448,6 +1448,9 @@ static int rtw89_core_tx_write_link(struct rtw89_dev *rtwdev,
+@@ -1450,6 +1450,9 @@ static int rtw89_core_tx_write_link(struct rtw89_dev *rtwdev,
  	struct rtw89_core_tx_request tx_req = {};
  	int ret;
  
@@ -24,7 +24,7 @@ index 6a67a31..d892b72 100644
  	tx_req.skb = skb;
  	tx_req.vif = vif;
  	tx_req.sta = sta;
-@@ -4907,10 +4910,13 @@ static void rtw89_core_txq_work(struct work_struct *w)
+@@ -4909,10 +4912,13 @@ static void rtw89_core_txq_work(struct work_struct *w)
  	bool reinvoke = false;
  	u8 ac;
  
@@ -39,7 +39,7 @@ index 6a67a31..d892b72 100644
  		/* reinvoke to process the last frame */
  		mod_delayed_work(rtwdev->txq_wq, &rtwdev->txq_reinvoke_work, 1);
  	}
-@@ -6710,6 +6716,7 @@ void rtw89_core_stop(struct rtw89_dev *rtwdev)
+@@ -6722,6 +6728,7 @@ void rtw89_core_stop(struct rtw89_dev *rtwdev)
  	rtw89_btc_ntfy_radio_state(rtwdev, BTC_RFCTRL_WL_OFF);
  
  	clear_bit(RTW89_FLAG_RUNNING, rtwdev->flags);
@@ -47,7 +47,7 @@ index 6a67a31..d892b72 100644
  
  	wiphy_work_cancel(wiphy, &rtwdev->c2h_work);
  	wiphy_work_cancel(wiphy, &rtwdev->cancel_6ghz_probe_work);
-@@ -6717,7 +6724,9 @@ void rtw89_core_stop(struct rtw89_dev *rtwdev)
+@@ -6729,7 +6736,9 @@ void rtw89_core_stop(struct rtw89_dev *rtwdev)
  	wiphy_work_cancel(wiphy, &btc->arp_notify_work);
  	wiphy_work_cancel(wiphy, &btc->dhcp_notify_work);
  	wiphy_work_cancel(wiphy, &btc->icmp_notify_work);
@@ -58,7 +58,7 @@ index 6a67a31..d892b72 100644
  	wiphy_delayed_work_cancel(wiphy, &rtwdev->track_work);
  	wiphy_delayed_work_cancel(wiphy, &rtwdev->track_ps_work);
 diff --git a/drivers/net/wireless/realtek/rtw89/fw.c b/drivers/net/wireless/realtek/rtw89/fw.c
-index d6a594b..31ae036 100644
+index 1c37034..a58cd2e 100644
 --- a/drivers/net/wireless/realtek/rtw89/fw.c
 +++ b/drivers/net/wireless/realtek/rtw89/fw.c
 @@ -4689,7 +4689,7 @@ int rtw89_fw_h2c_update_beacon(struct rtw89_dev *rtwdev,

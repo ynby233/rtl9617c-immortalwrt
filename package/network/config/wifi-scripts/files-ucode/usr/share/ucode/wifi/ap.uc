@@ -15,7 +15,7 @@ const PSK_HEX = /^[0-9a-fA-F]{64}$/;
 
 let hostapd_wnm;
 function hostapd_has_wnm() {
-	hostapd_wnm ??= (!fs.access('/usr/sbin/hostapd', 'x') || !system('/usr/sbin/hostapd -veap'));
+	hostapd_wnm ??= !!(fs.access('/usr/sbin/hostapd', 'x') && !system('/usr/sbin/hostapd -vwnm'));
 	return hostapd_wnm;
 }
 

@@ -5,11 +5,11 @@ Add the RTL8192XB RF calibration implementation.
 
 Signed-off-by: lyq1996 <lyq123233@163.com>
 
-Index: backports-7.2/drivers/net/wireless/realtek/rtw89/core.h
-===================================================================
---- backports-7.2.orig/drivers/net/wireless/realtek/rtw89/core.h
-+++ backports-7.2/drivers/net/wireless/realtek/rtw89/core.h
-@@ -5554,6 +5554,23 @@ struct rtw89_rx_dck_info {
+diff --git a/drivers/net/wireless/realtek/rtw89/core.h b/drivers/net/wireless/realtek/rtw89/core.h
+index fcd4bc7..8e564b8 100644
+--- a/drivers/net/wireless/realtek/rtw89/core.h
++++ b/drivers/net/wireless/realtek/rtw89/core.h
+@@ -5559,6 +5559,23 @@ struct rtw89_rx_dck_info {
  	u8 thermal[RF_PATH_MAX];
  };
  
@@ -33,7 +33,7 @@ Index: backports-7.2/drivers/net/wireless/realtek/rtw89/core.h
  struct rtw89_iqk_info {
  	bool lok_cor_fail[RTW89_IQK_CHS_NR][RTW89_IQK_PATH_NR];
  	bool lok_fin_fail[RTW89_IQK_CHS_NR][RTW89_IQK_PATH_NR];
-@@ -6541,6 +6558,7 @@ struct rtw89_dev {
+@@ -6546,6 +6563,7 @@ struct rtw89_dev {
  	struct rtw89_rfk_mcc_info rfk_mcc;
  	struct rtw89_lck_info lck;
  	struct rtw89_rx_dck_info rx_dck;
@@ -41,10 +41,11 @@ Index: backports-7.2/drivers/net/wireless/realtek/rtw89/core.h
  	bool is_tssi_mode[RF_PATH_MAX];
  	bool is_bt_iqk_timeout;
  
-Index: backports-7.2/drivers/net/wireless/realtek/rtw89/rtw8192xb_rfk.c
-===================================================================
+diff --git a/drivers/net/wireless/realtek/rtw89/rtw8192xb_rfk.c b/drivers/net/wireless/realtek/rtw89/rtw8192xb_rfk.c
+new file mode 100644
+index 0000000..f5d26e8
 --- /dev/null
-+++ backports-7.2/drivers/net/wireless/realtek/rtw89/rtw8192xb_rfk.c
++++ b/drivers/net/wireless/realtek/rtw89/rtw8192xb_rfk.c
 @@ -0,0 +1,3443 @@
 +// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
 +
@@ -3489,10 +3490,11 @@ Index: backports-7.2/drivers/net/wireless/realtek/rtw89/rtw8192xb_rfk.c
 +		lck->thermal[RF_PATH_B] = cur_ther[RF_PATH_B];
 +	}
 +}
-Index: backports-7.2/drivers/net/wireless/realtek/rtw89/rtw8192xb_rfk.h
-===================================================================
+diff --git a/drivers/net/wireless/realtek/rtw89/rtw8192xb_rfk.h b/drivers/net/wireless/realtek/rtw89/rtw8192xb_rfk.h
+new file mode 100644
+index 0000000..9442fa4
 --- /dev/null
-+++ backports-7.2/drivers/net/wireless/realtek/rtw89/rtw8192xb_rfk.h
++++ b/drivers/net/wireless/realtek/rtw89/rtw8192xb_rfk.h
 @@ -0,0 +1,37 @@
 +/* SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause */
 +

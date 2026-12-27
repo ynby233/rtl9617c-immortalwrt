@@ -8,10 +8,10 @@ RF calibrations.
 
 Signed-off-by: lyq1996 <lyq123233@163.com>
 
-Index: backports-7.2/drivers/net/wireless/realtek/rtw89/Kconfig
-===================================================================
---- backports-7.2.orig/drivers/net/wireless/realtek/rtw89/Kconfig
-+++ backports-7.2/drivers/net/wireless/realtek/rtw89/Kconfig
+diff --git a/drivers/net/wireless/realtek/rtw89/Kconfig b/drivers/net/wireless/realtek/rtw89/Kconfig
+index f1fcfe5..0ccadaa 100644
+--- a/drivers/net/wireless/realtek/rtw89/Kconfig
++++ b/drivers/net/wireless/realtek/rtw89/Kconfig
 @@ -163,6 +163,20 @@ config RTW89_8852CU
  
  	  802.11ax USB wireless network (Wi-Fi 6E) adapter
@@ -33,10 +33,10 @@ Index: backports-7.2/drivers/net/wireless/realtek/rtw89/Kconfig
  config RTW89_8922AE
  	tristate "Realtek 8922AE/8922AE-VS PCI wireless network (Wi-Fi 7) adapter"
  	depends on m
-Index: backports-7.2/drivers/net/wireless/realtek/rtw89/Makefile
-===================================================================
---- backports-7.2.orig/drivers/net/wireless/realtek/rtw89/Makefile
-+++ backports-7.2/drivers/net/wireless/realtek/rtw89/Makefile
+diff --git a/drivers/net/wireless/realtek/rtw89/Makefile b/drivers/net/wireless/realtek/rtw89/Makefile
+index 4e67871..ce7b07e 100644
+--- a/drivers/net/wireless/realtek/rtw89/Makefile
++++ b/drivers/net/wireless/realtek/rtw89/Makefile
 @@ -93,6 +93,15 @@ rtw89_8922ae-objs := rtw8922ae.o
  obj-$(CPTCFG_RTW89_8922AU) += rtw89_8922au.o
  rtw89_8922au-objs := rtw8922au.o
@@ -53,10 +53,164 @@ Index: backports-7.2/drivers/net/wireless/realtek/rtw89/Makefile
  rtw89_core-$(CPTCFG_RTW89_DEBUG) += debug.o
  
  obj-$(CPTCFG_RTW89_PCI) += rtw89_pci.o
-Index: backports-7.2/drivers/net/wireless/realtek/rtw89/rtw8192xb.c
-===================================================================
+diff --git a/drivers/net/wireless/realtek/rtw89/core.h b/drivers/net/wireless/realtek/rtw89/core.h
+index ecc246c..fcd4bc7 100644
+--- a/drivers/net/wireless/realtek/rtw89/core.h
++++ b/drivers/net/wireless/realtek/rtw89/core.h
+@@ -3635,6 +3635,7 @@ struct rtw89_efuse {
+ 	u8 rfe_type;
+ 	char country_code[2];
+ 	u8 adc_td;
++	u8 ft_pass;
+ 	u8 bt_setting_2;
+ 	u8 bt_setting_3;
+ 	u8 sn[RTW89_EFUSE_SN_LEN];
+diff --git a/drivers/net/wireless/realtek/rtw89/debug.c b/drivers/net/wireless/realtek/rtw89/debug.c
+index ca9712e..20b8ae7 100644
+--- a/drivers/net/wireless/realtek/rtw89/debug.c
++++ b/drivers/net/wireless/realtek/rtw89/debug.c
+@@ -1076,7 +1076,7 @@ rtw89_debug_priv_mac_reg_dump_select(struct rtw89_dev *rtwdev,
+ 		return -EINVAL;
+ 	}
+ 
+-	if (sel == RTW89_DBG_SEL_MAC_30 && chip->chip_id != RTL8852C) {
++	if (sel == RTW89_DBG_SEL_MAC_30 && !rtw89_is_rtl8852c_mac(rtwdev)) {
+ 		rtw89_info(rtwdev, "sel %d is address hole on chip %d\n", sel,
+ 			   chip->chip_id);
+ 		return -EINVAL;
+@@ -1246,7 +1246,7 @@ rtw89_debug_priv_mac_mem_dump_get(struct rtw89_dev *rtwdev,
+ 	if (debugfs_priv->mac_mem.sel >= RTW89_MAC_MEM_NUM)
+ 		return -ENOENT;
+ 
+-	if (rtwdev->chip->chip_id == RTL8852C) {
++	if (rtw89_is_rtl8852c_mac(rtwdev)) {
+ 		switch (debugfs_priv->mac_mem.sel) {
+ 		case RTW89_MAC_MEM_TXD_FIFO_0_V1:
+ 		case RTW89_MAC_MEM_TXD_FIFO_1_V1:
+@@ -1429,7 +1429,6 @@ out:
+ static int rtw89_debug_mac_dump_dmac_dbg(struct rtw89_dev *rtwdev,
+ 					 char *buf, size_t bufsz)
+ {
+-	const struct rtw89_chip_info *chip = rtwdev->chip;
+ 	char *p = buf, *end = buf + bufsz;
+ 	u32 dmac_err;
+ 	int i, ret;
+@@ -1450,7 +1449,7 @@ static int rtw89_debug_mac_dump_dmac_dbg(struct rtw89_dev *rtwdev,
+ 			       rtw89_read32(rtwdev, R_AX_WDE_ERR_FLAG_CFG_NUM1));
+ 		p += scnprintf(p, end - p, "R_AX_PLE_ERR_FLAG_CFG=0x%08x\n",
+ 			       rtw89_read32(rtwdev, R_AX_PLE_ERR_FLAG_CFG_NUM1));
+-		if (chip->chip_id == RTL8852C) {
++		if (rtw89_is_rtl8852c_mac(rtwdev)) {
+ 			p += scnprintf(p, end - p,
+ 				       "R_AX_PLE_ERRFLAG_MSG=0x%08x\n",
+ 				       rtw89_read32(rtwdev, R_AX_PLE_ERRFLAG_MSG));
+@@ -1471,7 +1470,7 @@ static int rtw89_debug_mac_dump_dmac_dbg(struct rtw89_dev *rtwdev,
+ 			       rtw89_read32(rtwdev, R_AX_WDRLS_ERR_IMR));
+ 		p += scnprintf(p, end - p, "R_AX_WDRLS_ERR_ISR=0x%08x\n",
+ 			       rtw89_read32(rtwdev, R_AX_WDRLS_ERR_ISR));
+-		if (chip->chip_id == RTL8852C)
++		if (rtw89_is_rtl8852c_mac(rtwdev))
+ 			p += scnprintf(p, end - p,
+ 				       "R_AX_RPQ_RXBD_IDX=0x%08x\n",
+ 				       rtw89_read32(rtwdev, R_AX_RPQ_RXBD_IDX_V1));
+@@ -1482,7 +1481,7 @@ static int rtw89_debug_mac_dump_dmac_dbg(struct rtw89_dev *rtwdev,
+ 	}
+ 
+ 	if (dmac_err & B_AX_WSEC_ERR_FLAG) {
+-		if (chip->chip_id == RTL8852C) {
++		if (rtw89_is_rtl8852c_mac(rtwdev)) {
+ 			p += scnprintf(p, end - p,
+ 				       "R_AX_SEC_ERR_IMR=0x%08x\n",
+ 				       rtw89_read32(rtwdev, R_AX_SEC_ERROR_FLAG_IMR));
+@@ -1590,7 +1589,7 @@ static int rtw89_debug_mac_dump_dmac_dbg(struct rtw89_dev *rtwdev,
+ 	}
+ 
+ 	if (dmac_err & B_AX_TXPKTCTRL_ERR_FLAG) {
+-		if (chip->chip_id == RTL8852C) {
++		if (rtw89_is_rtl8852c_mac(rtwdev)) {
+ 			p += scnprintf(p, end - p,
+ 				       "R_AX_TXPKTCTL_B0_ERRFLAG_IMR=0x%08x\n",
+ 				       rtw89_read32(rtwdev, R_AX_TXPKTCTL_B0_ERRFLAG_IMR));
+@@ -1638,7 +1637,7 @@ static int rtw89_debug_mac_dump_dmac_dbg(struct rtw89_dev *rtwdev,
+ 			       rtw89_read32(rtwdev, R_AX_PL_CPUQ_OP_2));
+ 		p += scnprintf(p, end - p, "R_AX_PL_CPUQ_OP_STATUS=0x%08x\n",
+ 			       rtw89_read32(rtwdev, R_AX_PL_CPUQ_OP_STATUS));
+-		if (chip->chip_id == RTL8852C) {
++		if (rtw89_is_rtl8852c_mac(rtwdev)) {
+ 			p += scnprintf(p, end - p, "R_AX_RX_CTRL0=0x%08x\n",
+ 				       rtw89_read32(rtwdev, R_AX_RX_CTRL0));
+ 			p += scnprintf(p, end - p, "R_AX_RX_CTRL1=0x%08x\n",
+@@ -1687,7 +1686,7 @@ static int rtw89_debug_mac_dump_dmac_dbg(struct rtw89_dev *rtwdev,
+ 	}
+ 
+ 	if (dmac_err & B_AX_BBRPT_ERR_FLAG) {
+-		if (chip->chip_id == RTL8852C) {
++		if (rtw89_is_rtl8852c_mac(rtwdev)) {
+ 			p += scnprintf(p, end - p,
+ 				       "R_AX_BBRPT_COM_ERR_IMR=0x%08x\n",
+ 				       rtw89_read32(rtwdev, R_AX_BBRPT_COM_ERR_IMR));
+@@ -1725,7 +1724,7 @@ static int rtw89_debug_mac_dump_dmac_dbg(struct rtw89_dev *rtwdev,
+ 		}
+ 	}
+ 
+-	if (dmac_err & B_AX_HAXIDMA_ERR_FLAG && chip->chip_id == RTL8852C) {
++	if (dmac_err & B_AX_HAXIDMA_ERR_FLAG && rtw89_is_rtl8852c_mac(rtwdev)) {
+ 		p += scnprintf(p, end - p, "R_AX_HAXIDMA_ERR_IMR=0x%08x\n",
+ 			       rtw89_read32(rtwdev, R_AX_HAXI_IDCT_MSK));
+ 		p += scnprintf(p, end - p, "R_AX_HAXIDMA_ERR_ISR=0x%08x\n",
+@@ -1740,7 +1739,6 @@ static int rtw89_debug_mac_dump_cmac_err(struct rtw89_dev *rtwdev,
+ 					 char *buf, size_t bufsz,
+ 					 enum rtw89_mac_idx band)
+ {
+-	const struct rtw89_chip_info *chip = rtwdev->chip;
+ 	char *p = buf, *end = buf + bufsz;
+ 	u32 offset = 0;
+ 	u32 cmac_err;
+@@ -1787,7 +1785,7 @@ static int rtw89_debug_mac_dump_cmac_err(struct rtw89_dev *rtwdev,
+ 	}
+ 
+ 	if (cmac_err & B_AX_DMA_TOP_ERR_IND) {
+-		if (chip->chip_id == RTL8852C) {
++		if (rtw89_is_rtl8852c_mac(rtwdev)) {
+ 			p += scnprintf(p, end - p,
+ 				       "R_AX_RX_ERR_FLAG [%d]=0x%08x\n", band,
+ 				       rtw89_read32(rtwdev, R_AX_RX_ERR_FLAG + offset));
+@@ -1803,7 +1801,7 @@ static int rtw89_debug_mac_dump_cmac_err(struct rtw89_dev *rtwdev,
+ 	}
+ 
+ 	if (cmac_err & B_AX_DMA_TOP_ERR_IND || cmac_err & B_AX_WMAC_RX_ERR_IND) {
+-		if (chip->chip_id == RTL8852C) {
++		if (rtw89_is_rtl8852c_mac(rtwdev)) {
+ 			p += scnprintf(p, end - p,
+ 				       "R_AX_PHYINFO_ERR_ISR [%d]=0x%08x\n",
+ 				       band,
+@@ -1830,7 +1828,7 @@ static int rtw89_debug_mac_dump_cmac_err(struct rtw89_dev *rtwdev,
+ 	}
+ 
+ 	if (cmac_err & B_AX_WMAC_TX_ERR_IND) {
+-		if (chip->chip_id == RTL8852C) {
++		if (rtw89_is_rtl8852c_mac(rtwdev)) {
+ 			p += scnprintf(p, end - p,
+ 				       "R_AX_TRXPTCL_ERROR_INDICA [%d]=0x%08x\n",
+ 				       band,
+diff --git a/drivers/net/wireless/realtek/rtw89/mac.c b/drivers/net/wireless/realtek/rtw89/mac.c
+index b3082e0..f7f5033 100644
+--- a/drivers/net/wireless/realtek/rtw89/mac.c
++++ b/drivers/net/wireless/realtek/rtw89/mac.c
+@@ -5875,7 +5875,7 @@ rtw89_mac_c2h_tx_rpt(struct rtw89_dev *rtwdev, struct sk_buff *c2h, u32 len)
+ 		rpt = (const struct rtw89_c2h_mac_tx_rpt *)c2h->data;
+ 		sw_define = le32_get_bits(rpt->w2, RTW89_C2H_MAC_TX_RPT_W2_SW_DEFINE);
+ 		tx_status = le32_get_bits(rpt->w2, RTW89_C2H_MAC_TX_RPT_W2_TX_STATE);
+-		if (rtwdev->chip->chip_id == RTL8852C)
++		if (rtw89_is_rtl8852c_mac(rtwdev))
+ 			txcnt = le32_get_bits(rpt->w5,
+ 					      RTW89_C2H_MAC_TX_RPT_W5_DATA_TX_CNT_V1);
+ 		else
+diff --git a/drivers/net/wireless/realtek/rtw89/rtw8192xb.c b/drivers/net/wireless/realtek/rtw89/rtw8192xb.c
+new file mode 100644
+index 0000000..2d3d2e7
 --- /dev/null
-+++ backports-7.2/drivers/net/wireless/realtek/rtw89/rtw8192xb.c
++++ b/drivers/net/wireless/realtek/rtw89/rtw8192xb.c
 @@ -0,0 +1,3264 @@
 +// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
 +/* Copyright(c) 2019-2022  Realtek Corporation
@@ -3322,10 +3476,11 @@ Index: backports-7.2/drivers/net/wireless/realtek/rtw89/rtw8192xb.c
 +MODULE_AUTHOR("Realtek Corporation");
 +MODULE_DESCRIPTION("Realtek 802.11ax wireless 8192XB driver");
 +MODULE_LICENSE("Dual BSD/GPL");
-Index: backports-7.2/drivers/net/wireless/realtek/rtw89/rtw8192xb.h
-===================================================================
+diff --git a/drivers/net/wireless/realtek/rtw89/rtw8192xb.h b/drivers/net/wireless/realtek/rtw89/rtw8192xb.h
+new file mode 100644
+index 0000000..6592f71
 --- /dev/null
-+++ backports-7.2/drivers/net/wireless/realtek/rtw89/rtw8192xb.h
++++ b/drivers/net/wireless/realtek/rtw89/rtw8192xb.h
 @@ -0,0 +1,53 @@
 +// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
 +
@@ -3380,10 +3535,11 @@ Index: backports-7.2/drivers/net/wireless/realtek/rtw89/rtw8192xb.h
 +extern const struct rtw89_chip_variant rtw8192xb_ap_variant;
 +
 +#endif
-Index: backports-7.2/drivers/net/wireless/realtek/rtw89/rtw8192xb_table.c
-===================================================================
+diff --git a/drivers/net/wireless/realtek/rtw89/rtw8192xb_table.c b/drivers/net/wireless/realtek/rtw89/rtw8192xb_table.c
+new file mode 100644
+index 0000000..3750c2b
 --- /dev/null
-+++ backports-7.2/drivers/net/wireless/realtek/rtw89/rtw8192xb_table.c
++++ b/drivers/net/wireless/realtek/rtw89/rtw8192xb_table.c
 @@ -0,0 +1,1804 @@
 +// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
 +#include "phy.h"
@@ -5189,10 +5345,11 @@ Index: backports-7.2/drivers/net/wireless/realtek/rtw89/rtw8192xb_table.c
 +		.lmt_ru = &rtw89_8192xb_tx_shape_lmt_ru,
 +	},
 +};
-Index: backports-7.2/drivers/net/wireless/realtek/rtw89/rtw8192xbe.c
-===================================================================
+diff --git a/drivers/net/wireless/realtek/rtw89/rtw8192xbe.c b/drivers/net/wireless/realtek/rtw89/rtw8192xbe.c
+new file mode 100644
+index 0000000..2afdb5e
 --- /dev/null
-+++ backports-7.2/drivers/net/wireless/realtek/rtw89/rtw8192xbe.c
++++ b/drivers/net/wireless/realtek/rtw89/rtw8192xbe.c
 @@ -0,0 +1,107 @@
 +// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
 +
@@ -5301,156 +5458,3 @@ Index: backports-7.2/drivers/net/wireless/realtek/rtw89/rtw8192xbe.c
 +MODULE_AUTHOR("Realtek Corporation");
 +MODULE_DESCRIPTION("Realtek 802.11ax wireless 8192XBE driver");
 +MODULE_LICENSE("Dual BSD/GPL");
-Index: backports-7.2/drivers/net/wireless/realtek/rtw89/mac.c
-===================================================================
---- backports-7.2.orig/drivers/net/wireless/realtek/rtw89/mac.c
-+++ backports-7.2/drivers/net/wireless/realtek/rtw89/mac.c
-@@ -5875,7 +5875,7 @@ rtw89_mac_c2h_tx_rpt(struct rtw89_dev *r
- 		rpt = (const struct rtw89_c2h_mac_tx_rpt *)c2h->data;
- 		sw_define = le32_get_bits(rpt->w2, RTW89_C2H_MAC_TX_RPT_W2_SW_DEFINE);
- 		tx_status = le32_get_bits(rpt->w2, RTW89_C2H_MAC_TX_RPT_W2_TX_STATE);
--		if (rtwdev->chip->chip_id == RTL8852C)
-+		if (rtw89_is_rtl8852c_mac(rtwdev))
- 			txcnt = le32_get_bits(rpt->w5,
- 					      RTW89_C2H_MAC_TX_RPT_W5_DATA_TX_CNT_V1);
- 		else
-Index: backports-7.2/drivers/net/wireless/realtek/rtw89/debug.c
-===================================================================
---- backports-7.2.orig/drivers/net/wireless/realtek/rtw89/debug.c
-+++ backports-7.2/drivers/net/wireless/realtek/rtw89/debug.c
-@@ -1076,7 +1076,7 @@ rtw89_debug_priv_mac_reg_dump_select(str
- 		return -EINVAL;
- 	}
- 
--	if (sel == RTW89_DBG_SEL_MAC_30 && chip->chip_id != RTL8852C) {
-+	if (sel == RTW89_DBG_SEL_MAC_30 && !rtw89_is_rtl8852c_mac(rtwdev)) {
- 		rtw89_info(rtwdev, "sel %d is address hole on chip %d\n", sel,
- 			   chip->chip_id);
- 		return -EINVAL;
-@@ -1246,7 +1246,7 @@ rtw89_debug_priv_mac_mem_dump_get(struct
- 	if (debugfs_priv->mac_mem.sel >= RTW89_MAC_MEM_NUM)
- 		return -ENOENT;
- 
--	if (rtwdev->chip->chip_id == RTL8852C) {
-+	if (rtw89_is_rtl8852c_mac(rtwdev)) {
- 		switch (debugfs_priv->mac_mem.sel) {
- 		case RTW89_MAC_MEM_TXD_FIFO_0_V1:
- 		case RTW89_MAC_MEM_TXD_FIFO_1_V1:
-@@ -1429,7 +1429,6 @@ out:
- static int rtw89_debug_mac_dump_dmac_dbg(struct rtw89_dev *rtwdev,
- 					 char *buf, size_t bufsz)
- {
--	const struct rtw89_chip_info *chip = rtwdev->chip;
- 	char *p = buf, *end = buf + bufsz;
- 	u32 dmac_err;
- 	int i, ret;
-@@ -1450,7 +1449,7 @@ static int rtw89_debug_mac_dump_dmac_dbg
- 			       rtw89_read32(rtwdev, R_AX_WDE_ERR_FLAG_CFG_NUM1));
- 		p += scnprintf(p, end - p, "R_AX_PLE_ERR_FLAG_CFG=0x%08x\n",
- 			       rtw89_read32(rtwdev, R_AX_PLE_ERR_FLAG_CFG_NUM1));
--		if (chip->chip_id == RTL8852C) {
-+		if (rtw89_is_rtl8852c_mac(rtwdev)) {
- 			p += scnprintf(p, end - p,
- 				       "R_AX_PLE_ERRFLAG_MSG=0x%08x\n",
- 				       rtw89_read32(rtwdev, R_AX_PLE_ERRFLAG_MSG));
-@@ -1471,7 +1470,7 @@ static int rtw89_debug_mac_dump_dmac_dbg
- 			       rtw89_read32(rtwdev, R_AX_WDRLS_ERR_IMR));
- 		p += scnprintf(p, end - p, "R_AX_WDRLS_ERR_ISR=0x%08x\n",
- 			       rtw89_read32(rtwdev, R_AX_WDRLS_ERR_ISR));
--		if (chip->chip_id == RTL8852C)
-+		if (rtw89_is_rtl8852c_mac(rtwdev))
- 			p += scnprintf(p, end - p,
- 				       "R_AX_RPQ_RXBD_IDX=0x%08x\n",
- 				       rtw89_read32(rtwdev, R_AX_RPQ_RXBD_IDX_V1));
-@@ -1482,7 +1481,7 @@ static int rtw89_debug_mac_dump_dmac_dbg
- 	}
- 
- 	if (dmac_err & B_AX_WSEC_ERR_FLAG) {
--		if (chip->chip_id == RTL8852C) {
-+		if (rtw89_is_rtl8852c_mac(rtwdev)) {
- 			p += scnprintf(p, end - p,
- 				       "R_AX_SEC_ERR_IMR=0x%08x\n",
- 				       rtw89_read32(rtwdev, R_AX_SEC_ERROR_FLAG_IMR));
-@@ -1590,7 +1589,7 @@ static int rtw89_debug_mac_dump_dmac_dbg
- 	}
- 
- 	if (dmac_err & B_AX_TXPKTCTRL_ERR_FLAG) {
--		if (chip->chip_id == RTL8852C) {
-+		if (rtw89_is_rtl8852c_mac(rtwdev)) {
- 			p += scnprintf(p, end - p,
- 				       "R_AX_TXPKTCTL_B0_ERRFLAG_IMR=0x%08x\n",
- 				       rtw89_read32(rtwdev, R_AX_TXPKTCTL_B0_ERRFLAG_IMR));
-@@ -1638,7 +1637,7 @@ static int rtw89_debug_mac_dump_dmac_dbg
- 			       rtw89_read32(rtwdev, R_AX_PL_CPUQ_OP_2));
- 		p += scnprintf(p, end - p, "R_AX_PL_CPUQ_OP_STATUS=0x%08x\n",
- 			       rtw89_read32(rtwdev, R_AX_PL_CPUQ_OP_STATUS));
--		if (chip->chip_id == RTL8852C) {
-+		if (rtw89_is_rtl8852c_mac(rtwdev)) {
- 			p += scnprintf(p, end - p, "R_AX_RX_CTRL0=0x%08x\n",
- 				       rtw89_read32(rtwdev, R_AX_RX_CTRL0));
- 			p += scnprintf(p, end - p, "R_AX_RX_CTRL1=0x%08x\n",
-@@ -1687,7 +1686,7 @@ static int rtw89_debug_mac_dump_dmac_dbg
- 	}
- 
- 	if (dmac_err & B_AX_BBRPT_ERR_FLAG) {
--		if (chip->chip_id == RTL8852C) {
-+		if (rtw89_is_rtl8852c_mac(rtwdev)) {
- 			p += scnprintf(p, end - p,
- 				       "R_AX_BBRPT_COM_ERR_IMR=0x%08x\n",
- 				       rtw89_read32(rtwdev, R_AX_BBRPT_COM_ERR_IMR));
-@@ -1725,7 +1724,7 @@ static int rtw89_debug_mac_dump_dmac_dbg
- 		}
- 	}
- 
--	if (dmac_err & B_AX_HAXIDMA_ERR_FLAG && chip->chip_id == RTL8852C) {
-+	if (dmac_err & B_AX_HAXIDMA_ERR_FLAG && rtw89_is_rtl8852c_mac(rtwdev)) {
- 		p += scnprintf(p, end - p, "R_AX_HAXIDMA_ERR_IMR=0x%08x\n",
- 			       rtw89_read32(rtwdev, R_AX_HAXI_IDCT_MSK));
- 		p += scnprintf(p, end - p, "R_AX_HAXIDMA_ERR_ISR=0x%08x\n",
-@@ -1740,7 +1739,6 @@ static int rtw89_debug_mac_dump_cmac_err
- 					 char *buf, size_t bufsz,
- 					 enum rtw89_mac_idx band)
- {
--	const struct rtw89_chip_info *chip = rtwdev->chip;
- 	char *p = buf, *end = buf + bufsz;
- 	u32 offset = 0;
- 	u32 cmac_err;
-@@ -1787,7 +1785,7 @@ static int rtw89_debug_mac_dump_cmac_err
- 	}
- 
- 	if (cmac_err & B_AX_DMA_TOP_ERR_IND) {
--		if (chip->chip_id == RTL8852C) {
-+		if (rtw89_is_rtl8852c_mac(rtwdev)) {
- 			p += scnprintf(p, end - p,
- 				       "R_AX_RX_ERR_FLAG [%d]=0x%08x\n", band,
- 				       rtw89_read32(rtwdev, R_AX_RX_ERR_FLAG + offset));
-@@ -1803,7 +1801,7 @@ static int rtw89_debug_mac_dump_cmac_err
- 	}
- 
- 	if (cmac_err & B_AX_DMA_TOP_ERR_IND || cmac_err & B_AX_WMAC_RX_ERR_IND) {
--		if (chip->chip_id == RTL8852C) {
-+		if (rtw89_is_rtl8852c_mac(rtwdev)) {
- 			p += scnprintf(p, end - p,
- 				       "R_AX_PHYINFO_ERR_ISR [%d]=0x%08x\n",
- 				       band,
-@@ -1830,7 +1828,7 @@ static int rtw89_debug_mac_dump_cmac_err
- 	}
- 
- 	if (cmac_err & B_AX_WMAC_TX_ERR_IND) {
--		if (chip->chip_id == RTL8852C) {
-+		if (rtw89_is_rtl8852c_mac(rtwdev)) {
- 			p += scnprintf(p, end - p,
- 				       "R_AX_TRXPTCL_ERROR_INDICA [%d]=0x%08x\n",
- 				       band,
-Index: backports-7.2/drivers/net/wireless/realtek/rtw89/core.h
-===================================================================
---- backports-7.2.orig/drivers/net/wireless/realtek/rtw89/core.h
-+++ backports-7.2/drivers/net/wireless/realtek/rtw89/core.h
-@@ -3630,6 +3630,7 @@ struct rtw89_efuse {
- 	u8 rfe_type;
- 	char country_code[2];
- 	u8 adc_td;
-+	u8 ft_pass;
- 	u8 bt_setting_2;
- 	u8 bt_setting_3;
- 	u8 sn[RTW89_EFUSE_SN_LEN];

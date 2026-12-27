@@ -50,10 +50,10 @@ index ef306c7..bca5035 100644
  rtw89_core-$(CONFIG_PM) += wow.o
 diff --git a/drivers/net/wireless/realtek/rtw89/ap_muru.c b/drivers/net/wireless/realtek/rtw89/ap_muru.c
 new file mode 100644
-index 0000000..e3c866e
+index 0000000..bdfa914
 --- /dev/null
 +++ b/drivers/net/wireless/realtek/rtw89/ap_muru.c
-@@ -0,0 +1,3016 @@
+@@ -0,0 +1,3196 @@
 +// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
 +/* Copyright(c) 2026 Realtek / RTL9617C AP MURU support
 + *
@@ -70,6 +70,7 @@ index 0000000..e3c866e
 +#include <linux/unaligned.h>
 +
 +#include "ap_muru.h"
++#include "ap_twt.h"
 +#include "core.h"
 +#include "debug.h"
 +#include "fw.h"
@@ -129,7 +130,7 @@ index 0000000..e3c866e
 +#define RTW89_AP_MURU_MU_STS_BASE	16	/* 16..21 for MU entries */
 +#define RTW89_AP_MURU_MU_F2P_IDX	0	/* SU-BFER paused while MU active */
 +#define RTW89_AP_MURU_MU_SND_PERIOD_MS	40
-+#define RTW89_AP_MURU_MU_MIN_RSSI_DBM	(-70)
++#define RTW89_AP_MURU_MU_MIN_RSSI_DBM	(-55)
 +#define RTW89_AP_MURU_MAX_RU_STA	4
 +#define RTW89_AP_MURU_MAX_CAND		8
 +
@@ -161,10 +162,11 @@ index 0000000..e3c866e
 +	__le32 w12;
 +} __packed;
 +
-+/* OEM mac_mu_sta_upd (h2cb_put = 8 bytes: w0 + w1) */
++/* OEM mac_mu_sta_upd (12 bytes: w0 + w1 + w2 reserved=0) */
 +struct rtw89_h2c_mu_sta_upd {
 +	__le32 w0;
 +	__le32 w1;
++	__le32 w2;
 +} __packed;
 +
 +/* OEM mac_set_fixmode_mib (16 bytes, cat=1 cl=5 fn=0 tbl_class=8) */
@@ -175,16 +177,18 @@ index 0000000..e3c866e
 +	__le32 w3;
 +} __packed;
 +
-+/* OEM mac_ss_ul_sta_upd (h2cb_put = 12 bytes, cat=1 cl=5 fn=6) */
++/* OEM mac_ss_ul_sta_upd (16 bytes, cat=1 cl=5 fn=6, w3 reserved=0) */
 +struct rtw89_h2c_ss_ul_sta_upd {
 +	__le32 w0;
 +	__le32 w1;
 +	__le32 w2;
++	__le32 w3;
 +} __packed;
 +
-+/* OEM mac_ss_ul_grp_upd (h2cb_put = 4 bytes, cat=1 cl=8 fn=2) */
++/* OEM mac_ss_ul_grp_upd (8 bytes, cat=1 cl=8 fn=2, w1 reserved=0) */
 +struct rtw89_h2c_ss_ul_grp_upd {
 +	__le32 w0;
++	__le32 w1;
 +} __packed;
 +
 +/* OEM mac_upd_ul_fixinfo (108 bytes, cat=1 cl=5 fn=0 tbl_class=7) */
@@ -341,11 +345,16 @@ index 0000000..e3c866e
 +	u8 chanctx_idx;
 +	s8 avg_rssi;
 +	u16 aid;
++	u16 he_cap;
 +	bool is_he;
 +	bool he_su_bfee;
 +	bool he_mu_bfee;
 +	bool ng16;
 +	bool ldpc;
++	bool gi_ltf_4x8;
++	bool gi_ltf_1x8;
++	bool tx_active;
++	bool rx_active;
 +	u8 addr[ETH_ALEN];
 +	u8 ta[ETH_ALEN];
 +};
@@ -439,8 +448,13 @@ index 0000000..e3c866e
 +
 +	/* Saved original register values for exact restoration */
 +	bool orig_swtx_valid;
++	bool orig_ss_9e1c_applied;
 +	u32 orig_ss_ctrl;
 +	u32 orig_ss_wmm;
++	u32 orig_ss_9e24;
++	u32 orig_ss_9e1c;
++	u32 orig_ss_9ea4;
++	u32 orig_ss_9e9c;
 +	u32 orig_ptcl_c600;
 +
 +	bool orig_tcr0_valid;
@@ -461,6 +475,8 @@ index 0000000..e3c866e
 +	struct rtw89_muru_ru_grp dl_ru_grp;
 +	struct rtw89_muru_ru_grp ul_ru_grp;
 +	struct rtw89_muru_counters cnt;
++	u64 last_tx_bytes[128];
++	u64 last_rx_bytes[128];
 +};
 +
 +static bool rtw89_ap_muru_hw_supported(struct rtw89_dev *rtwdev)
@@ -591,35 +607,38 @@ index 0000000..e3c866e
 +	return (u8)clamp_t(int, (int)rssi_dbm + 110, 20, 90);
 +}
 +
-+/* Exact OEM RU allocation indices for 2/3/4 STAs per BW
-+ * (verified from _phl_ru_set_dlru_tbl_fix_default & phl_bw160_init_8ru_pos).
++/* Exact OEM RU allocation indices for 2/3/4 STAs per BW in HALBB/MAC wire
++ * format ((ru_idx << 1) | ps160), matching phl_bw160_init_8ru_pos and
++ * _phl_ru_set_dlru_tbl_fix_default.
 + * Indexing: ru_pos[sta_idx][grp_size - 2] for grp_size in {2, 3, 4}.
 + */
++#define RTW89_RU_POS(idx, ps160) ((u8)(((idx) << 1) | (ps160)))
++
 +static void rtw89_ap_muru_get_ru_pos(u8 bw, u8 sta_idx, u8 pos[3])
 +{
 +	static const u8 pos_20[4][3] = {
-+		{ 0x35, 0x35, 0x25 },
-+		{ 0x36, 0x27, 0x26 },
-+		{ 0x36, 0x28, 0x27 },
-+		{ 0x36, 0x28, 0x28 },
++		{ RTW89_RU_POS(0x35, 0), RTW89_RU_POS(0x35, 0), RTW89_RU_POS(0x25, 0) },
++		{ RTW89_RU_POS(0x36, 0), RTW89_RU_POS(0x27, 0), RTW89_RU_POS(0x26, 0) },
++		{ RTW89_RU_POS(0x36, 0), RTW89_RU_POS(0x28, 0), RTW89_RU_POS(0x27, 0) },
++		{ RTW89_RU_POS(0x36, 0), RTW89_RU_POS(0x28, 0), RTW89_RU_POS(0x28, 0) },
 +	};
 +	static const u8 pos_40[4][3] = {
-+		{ 0x3d, 0x3d, 0x35 },
-+		{ 0x3e, 0x37, 0x36 },
-+		{ 0x3e, 0x38, 0x37 },
-+		{ 0x3e, 0x38, 0x38 },
++		{ RTW89_RU_POS(0x3d, 0), RTW89_RU_POS(0x3d, 0), RTW89_RU_POS(0x35, 0) },
++		{ RTW89_RU_POS(0x3e, 0), RTW89_RU_POS(0x37, 0), RTW89_RU_POS(0x36, 0) },
++		{ RTW89_RU_POS(0x3e, 0), RTW89_RU_POS(0x38, 0), RTW89_RU_POS(0x37, 0) },
++		{ RTW89_RU_POS(0x3e, 0), RTW89_RU_POS(0x38, 0), RTW89_RU_POS(0x38, 0) },
 +	};
 +	static const u8 pos_80[4][3] = {
-+		{ 0x41, 0x41, 0x3d },
-+		{ 0x42, 0x3f, 0x3e },
-+		{ 0x42, 0x40, 0x3f },
-+		{ 0x42, 0x40, 0x40 },
++		{ RTW89_RU_POS(0x41, 0), RTW89_RU_POS(0x41, 0), RTW89_RU_POS(0x3d, 0) },
++		{ RTW89_RU_POS(0x42, 0), RTW89_RU_POS(0x3f, 0), RTW89_RU_POS(0x3e, 0) },
++		{ RTW89_RU_POS(0x42, 0), RTW89_RU_POS(0x40, 0), RTW89_RU_POS(0x3f, 0) },
++		{ RTW89_RU_POS(0x42, 0), RTW89_RU_POS(0x40, 0), RTW89_RU_POS(0x40, 0) },
 +	};
 +	static const u8 pos_160[4][3] = {
-+		{ 0x86, 0x86, 0x82 },
-+		{ 0x87, 0x83, 0x84 },
-+		{ 0x87, 0x85, 0x83 },
-+		{ 0x87, 0x85, 0x85 },
++		{ RTW89_RU_POS(0x43, 0), RTW89_RU_POS(0x43, 0), RTW89_RU_POS(0x41, 0) },
++		{ RTW89_RU_POS(0x43, 1), RTW89_RU_POS(0x41, 1), RTW89_RU_POS(0x42, 0) },
++		{ RTW89_RU_POS(0x43, 1), RTW89_RU_POS(0x42, 1), RTW89_RU_POS(0x41, 1) },
++		{ RTW89_RU_POS(0x43, 1), RTW89_RU_POS(0x42, 1), RTW89_RU_POS(0x42, 1) },
 +	};
 +	const u8 (*tbl)[3];
 +
@@ -782,12 +801,13 @@ index 0000000..e3c866e
 +	struct rtw89_h2c_mu_sta_upd h2c = {};
 +	int ret;
 +
-+	static_assert(sizeof(h2c) == 8);
++	static_assert(sizeof(h2c) == 12);
 +
 +	/* prot/rsp = 0 (FW auto MU-RTS / MU-BAR selection) */
 +	h2c.w0 = le32_encode_bits(mac_id, GENMASK(7, 0)) |
 +		 le32_encode_bits(mu_idx, GENMASK(15, 8));
 +	h2c.w1 = le32_encode_bits(mugrp_bmap, GENMASK(28, 24));
++	h2c.w2 = 0;
 +
 +	ret = rtw89_ap_muru_send_h2c(rtwdev, H2C_CAT_MAC, H2C_CL_MAC_MEDIA_RPT,
 +				     H2C_FUNC_MAC_MU_STA_UPD, &h2c,
@@ -934,10 +954,10 @@ index 0000000..e3c866e
 +	para->wd[2].d1 = cpu_to_le32(bfrp_d1);
 +	para->wd[2].d2 = cpu_to_le32(RTW89_H2C_SND_WD_D2_HE_TB_BFRP0);
 +
-+	/* HE F2P info DW0 (offset 376..379) */
++	/* HE F2P info DW0: ul_len[11:0], gi_ltf[13:12]=2, bw[15:14] */
 +	f2p_w0 = u32_encode_bits(min_t(u32, max_ul_len, 0xfff), GENMASK(11, 0)) |
 +		 u32_encode_bits(2, GENMASK(13, 12)) |
-+		 u32_encode_bits(2, GENMASK(15, 14));
++		 u32_encode_bits(grp->bw & 0x3, GENMASK(15, 14));
 +	put_unaligned_le32(f2p_w0, &para->he_f2p_info[0]);
 +
 +	sts_bmap = BIT(grp->sta[0].bf_sts_idx) | BIT(grp->sta[1].bf_sts_idx);
@@ -1166,7 +1186,8 @@ index 0000000..e3c866e
 +}
 +
 +static int rtw89_ap_muru_h2c_dlmacid_cfg(struct rtw89_dev *rtwdev,
-+					 u8 mac_id, u8 bw)
++					 const struct rtw89_muru_cand *cand,
++					 u8 bw)
 +{
 +	struct rtw89_h2c_bb_dlmacid_cfg h2c = {};
 +	u32 dl_cfg;
@@ -1175,17 +1196,20 @@ index 0000000..e3c866e
 +
 +	static_assert(sizeof(h2c) == 12);
 +
-+	h2c.mac_id = mac_id;
++	h2c.mac_id = cand->mac_id;
 +	/* dl_su_bw[11:10], gi_ltf_4x8[24], gi_ltf_1x8[25] */
-+	dl_cfg = u32_encode_bits(bw & 0x3, GENMASK(11, 10)) | BIT(24) | BIT(25);
++	dl_cfg = u32_encode_bits(bw & 0x3, GENMASK(11, 10)) |
++		 (cand->gi_ltf_4x8 ? BIT(24) : 0) |
++		 (cand->gi_ltf_1x8 ? BIT(25) : 0);
 +	put_unaligned_le32(dl_cfg, h2c.dl_cfg);
 +
-+	/* dl_su_info_en[0], dl_su_gi_ltf[5:3]=2, dl_su_coding[8]=1 (LDPC) */
-+	dl_info = BIT(0) | u16_encode_bits(2, GENMASK(5, 3)) | BIT(8);
++	/* dl_su_info_en[0], dl_su_gi_ltf[5:3]=2, dl_su_coding[8]=LDPC */
++	dl_info = BIT(0) | u16_encode_bits(2, GENMASK(5, 3)) |
++		  (cand->ldpc ? BIT(8) : 0);
 +	put_unaligned_le16(dl_info, h2c.dl_info);
 +
-+	/* Support standard HE RU sizes + 1024QAM */
-+	h2c.he_cap = cpu_to_le16(0x03ff);
++	/* Derived from peer link_sta->he_cap */
++	h2c.he_cap = cpu_to_le16(cand->he_cap);
 +	h2c.flags = 0;
 +
 +	ret = rtw89_ap_muru_send_h2c(rtwdev, H2C_CAT_OUTSRC, H2C_CL_OUTSRC_RUA,
@@ -1226,12 +1250,13 @@ index 0000000..e3c866e
 +	struct rtw89_h2c_ss_ul_sta_upd h2c = {};
 +	int ret;
 +
-+	static_assert(sizeof(h2c) == 12);
++	static_assert(sizeof(h2c) == 16);
 +
 +	h2c.w0 = le32_encode_bits(mac_id, GENMASK(7, 0)) |
 +		 le32_encode_bits(add ? 1 : 0, BIT(8));
 +	h2c.w1 = 0;
 +	h2c.w2 = le32_encode_bits(add ? ul_grp_bmap : 0, GENMASK(15, 0));
++	h2c.w3 = 0;
 +
 +	ret = rtw89_ap_muru_send_h2c(rtwdev, H2C_CAT_MAC, H2C_CL_MAC_FR_EXCHG,
 +				     H2C_FUNC_MAC_SS_UL_STA_UPD, &h2c,
@@ -1248,11 +1273,12 @@ index 0000000..e3c866e
 +	struct rtw89_h2c_ss_ul_grp_upd h2c = {};
 +	int ret;
 +
-+	static_assert(sizeof(h2c) == 4);
++	static_assert(sizeof(h2c) == 8);
 +
 +	h2c.w0 = le32_encode_bits(macid_u0, GENMASK(7, 0)) |
 +		 le32_encode_bits(macid_u1, GENMASK(15, 8)) |
 +		 le32_encode_bits(grp_bmap, GENMASK(31, 16));
++	h2c.w1 = 0;
 +
 +	ret = rtw89_ap_muru_send_h2c(rtwdev, H2C_CAT_MAC, H2C_CL_MAC_MEDIA_RPT,
 +				     H2C_FUNC_MAC_SS_UL_GRP_UPD, &h2c,
@@ -1435,6 +1461,8 @@ index 0000000..e3c866e
 +
 +	if (!muru || !rtw89_is_rtl8852c_mac(rtwdev))
 +		return;
++	if (!en && !muru->dl_ru_regs_applied)
++		return;
 +	if (rtw89_mac_check_mac_en(rtwdev, mac_idx, RTW89_CMAC_SEL))
 +		return;
 +
@@ -1486,6 +1514,8 @@ index 0000000..e3c866e
 +	u32 muedca_en_reg, tb_ppdu_reg;
 +
 +	if (!muru || !rtw89_is_rtl8852c_mac(rtwdev))
++		return;
++	if (!en && !muru->ul_ru_regs_applied)
 +		return;
 +	if (rtw89_mac_check_mac_en(rtwdev, mac_idx, RTW89_CMAC_SEL))
 +		return;
@@ -1624,18 +1654,26 @@ index 0000000..e3c866e
 +		if (!muru->orig_swtx_valid) {
 +			muru->orig_ss_ctrl = rtw89_read32(rtwdev, R_AX_SS_CTRL);
 +			muru->orig_ss_wmm = rtw89_read32(rtwdev, R_AX_SS_WMM_TBL_CTRL);
++			muru->orig_ss_9e24 = rtw89_read32(rtwdev, R_AX_SS_CTRL_9E24);
++			muru->orig_ss_9e1c = rtw89_read32(rtwdev, R_AX_SS_CTRL_9E1C);
++			muru->orig_ss_9ea4 = rtw89_read32(rtwdev, R_AX_SS_CTRL_9EA4);
++			muru->orig_ss_9e9c = rtw89_read32(rtwdev, R_AX_SS_CTRL_9E9C);
 +			muru->orig_ptcl_c600 = rtw89_read32(rtwdev, ptcl_reg);
 +			muru->orig_swtx_valid = true;
 +		}
 +
-+		/* OEM SW_TX_MODE one-time DMAC SS setup */
-+		if (!muru->sw_tx_hw_inited) {
-+			rtw89_write32(rtwdev, R_AX_SS_CTRL_9E24, 0x0003001b);
++		/* OEM SW_TX_MODE DMAC SS setup (avoid clobbering TWT's 0x9E1C) */
++		rtw89_write32(rtwdev, R_AX_SS_CTRL_9E24, 0x0003001b);
++		if (!rtw89_ap_twt_has_active(rtwdev)) {
 +			rtw89_write32(rtwdev, R_AX_SS_CTRL_9E1C, 0x00010050);
-+			rtw89_write32(rtwdev, R_AX_SS_CTRL_9EA4, 0x0000ffff);
-+			rtw89_write32(rtwdev, R_AX_SS_CTRL_9E9C, 0x0000ffff);
-+			muru->sw_tx_hw_inited = true;
++			muru->orig_ss_9e1c_applied = true;
++		} else {
++			muru->orig_ss_9e1c_applied = false;
 +		}
++		rtw89_write32(rtwdev, R_AX_SS_CTRL_9EA4, 0x0000ffff);
++		rtw89_write32(rtwdev, R_AX_SS_CTRL_9E9C, 0x0000ffff);
++		muru->sw_tx_hw_inited = true;
++
 +		rtw89_write32_set(rtwdev, R_AX_SS_CTRL,
 +				  B_AX_SS_NONEMPTY_SS2FINFO_EN);
 +		rtw89_write32_set(rtwdev, R_AX_SS_WMM_TBL_CTRL, 0x00003f3f);
@@ -1650,13 +1688,26 @@ index 0000000..e3c866e
 +
 +		ret = rtw89_ap_muru_h2c_txmode_switch(rtwdev, mac_idx, true);
 +		if (ret) {
-+			/* Roll back registers if H2C failed */
++			/* Roll back all modified registers if H2C failed */
 +			rtw89_write32(rtwdev, ptcl_reg, muru->orig_ptcl_c600);
 +			rtw89_write32(rtwdev, R_AX_SS_WMM_TBL_CTRL,
 +				      muru->orig_ss_wmm);
 +			if (!(muru->orig_ss_ctrl & B_AX_SS_NONEMPTY_SS2FINFO_EN))
 +				rtw89_write32_clr(rtwdev, R_AX_SS_CTRL,
 +						  B_AX_SS_NONEMPTY_SS2FINFO_EN);
++			rtw89_write32(rtwdev, R_AX_SS_CTRL_9E24,
++				      muru->orig_ss_9e24);
++			if (muru->orig_ss_9e1c_applied &&
++			    !rtw89_ap_twt_has_active(rtwdev))
++				rtw89_write32(rtwdev, R_AX_SS_CTRL_9E1C,
++					      muru->orig_ss_9e1c);
++			rtw89_write32(rtwdev, R_AX_SS_CTRL_9EA4,
++				      muru->orig_ss_9ea4);
++			rtw89_write32(rtwdev, R_AX_SS_CTRL_9E9C,
++				      muru->orig_ss_9e9c);
++			muru->orig_ss_9e1c_applied = false;
++			muru->orig_swtx_valid = false;
++			muru->sw_tx_hw_inited = false;
 +			return ret;
 +		}
 +
@@ -1678,6 +1729,15 @@ index 0000000..e3c866e
 +		if (!(muru->orig_ss_ctrl & B_AX_SS_NONEMPTY_SS2FINFO_EN))
 +			rtw89_write32_clr(rtwdev, R_AX_SS_CTRL,
 +					  B_AX_SS_NONEMPTY_SS2FINFO_EN);
++		rtw89_write32(rtwdev, R_AX_SS_CTRL_9E24, muru->orig_ss_9e24);
++		if (muru->orig_ss_9e1c_applied &&
++		    !rtw89_ap_twt_has_active(rtwdev))
++			rtw89_write32(rtwdev, R_AX_SS_CTRL_9E1C,
++				      muru->orig_ss_9e1c);
++		rtw89_write32(rtwdev, R_AX_SS_CTRL_9EA4, muru->orig_ss_9ea4);
++		rtw89_write32(rtwdev, R_AX_SS_CTRL_9E9C, muru->orig_ss_9e9c);
++		muru->orig_ss_9e1c_applied = false;
++		muru->orig_swtx_valid = false;
 +	} else {
 +		rtw89_write8_set(rtwdev, ptcl_reg,
 +				 B_AX_CMAC_TX_MODE_0 | B_AX_CMAC_TX_MODE_1);
@@ -1688,6 +1748,7 @@ index 0000000..e3c866e
 +		rtw89_write32_clr(rtwdev, R_AX_SS_CTRL,
 +				  B_AX_SS_NONEMPTY_SS2FINFO_EN);
 +	}
++	muru->sw_tx_hw_inited = false;
 +
 +	/* Guarantee runtime OFDMA registers are restored */
 +	rtw89_ap_muru_apply_dl_ru_regs(rtwdev, mac_idx, phy_idx, false);
@@ -1777,9 +1838,13 @@ index 0000000..e3c866e
 +		macids[i] = grp->sta[i].mac_id;
 +
 +	if (fw_ok) {
-+		for (i = 0; i < RTW89_AP_MURU_MU_STA_NUM; i++)
-+			rtw89_ap_muru_h2c_mu_sta_upd(rtwdev, grp->sta[i].mac_id,
-+						     grp->sta[i].mu_idx, 0);
++		if (grp->mu_sta_upd_sent) {
++			for (i = 0; i < RTW89_AP_MURU_MU_STA_NUM; i++)
++				rtw89_ap_muru_h2c_mu_sta_upd(rtwdev,
++							     grp->sta[i].mac_id,
++							     grp->sta[i].mu_idx,
++							     0);
++		}
 +
 +		rtw89_ap_muru_h2c_ss_dl_grp_upd(rtwdev, grp->grp_id, false,
 +						true, macids,
@@ -1787,10 +1852,11 @@ index 0000000..e3c866e
 +						grp->bw, 0);
 +		rtw89_ap_muru_h2c_snd_mu(rtwdev, grp, 0, false);
 +
++		/* Always clear MU CSI buffer indices 4..5 BEFORE resuming SU-BFER */
 +		for (i = 0; i < RTW89_AP_MURU_MU_STA_NUM; i++)
 +			rtw89_ap_muru_set_csi_buf_idx(rtwdev, grp->mac_idx,
 +						      0xff,
-+						      grp->sta[i].bf_entry_idx,
++						      RTW89_AP_MURU_MU_BF_ENTRY_BASE + i,
 +						      0);
 +
 +		if (!rtwdev->su_bfer.active_cnt &&
@@ -1834,25 +1900,51 @@ index 0000000..e3c866e
 +	    grp->mac_idx == mac_idx &&
 +	    ((grp->sta[0].mac_id == c0->mac_id && grp->sta[1].mac_id == c1->mac_id) ||
 +	     (grp->sta[0].mac_id == c1->mac_id && grp->sta[1].mac_id == c0->mac_id))) {
-+		/* Refresh RSSI & poll HW sounding status */
-+		u32 sts_base = rtw89_mac_reg_by_idx(rtwdev, R_AX_SND_STS_BASE,
-+						    grp->mac_idx);
-+		u16 sts0 = rtw89_read16(rtwdev, sts_base + 2 * grp->sta[0].bf_sts_idx);
-+		u16 sts1 = rtw89_read16(rtwdev, sts_base + 2 * grp->sta[1].bf_sts_idx);
-+
 +		grp->sta[0].avg_rssi = grp->sta[0].mac_id == c0->mac_id ?
 +				       c0->avg_rssi : c1->avg_rssi;
 +		grp->sta[1].avg_rssi = grp->sta[1].mac_id == c1->mac_id ?
 +				       c1->avg_rssi : c0->avg_rssi;
-+		grp->snd_ok = !!((sts0 & B_AX_SND_STS_OK) &&
-+				 (sts1 & B_AX_SND_STS_OK));
++
++		/* Poll HW sounding status before sending mac_mu_sta_upd */
++		if (!rtw89_mac_check_mac_en(rtwdev, grp->mac_idx,
++					    RTW89_CMAC_SEL)) {
++			u32 sts_base = rtw89_mac_reg_by_idx(rtwdev,
++							    R_AX_SND_STS_BASE,
++							    grp->mac_idx);
++			u16 sts0 = rtw89_read16(rtwdev,
++						sts_base + 2 * grp->sta[0].bf_sts_idx);
++			u16 sts1 = rtw89_read16(rtwdev,
++						sts_base + 2 * grp->sta[1].bf_sts_idx);
++
++			grp->snd_ok = !!((sts0 & B_AX_SND_STS_OK) &&
++					 (sts1 & B_AX_SND_STS_OK));
++		}
++
 +		if (grp->snd_ok && !grp->mu_sta_upd_sent) {
-+			for (i = 0; i < RTW89_AP_MURU_MU_STA_NUM; i++)
-+				rtw89_ap_muru_h2c_mu_sta_upd(rtwdev,
-+							     grp->sta[i].mac_id,
-+							     grp->sta[i].mu_idx,
-+							     BIT(grp->grp_id));
-+			grp->mu_sta_upd_sent = true;
++			bool failed = false;
++
++			for (i = 0; i < RTW89_AP_MURU_MU_STA_NUM; i++) {
++				if (rtw89_ap_muru_h2c_mu_sta_upd(rtwdev,
++								 grp->sta[i].mac_id,
++								 grp->sta[i].mu_idx,
++								 BIT(grp->grp_id))) {
++					failed = true;
++					break;
++				}
++			}
++			if (failed) {
++				while (--i >= 0)
++					rtw89_ap_muru_h2c_mu_sta_upd(rtwdev,
++								     grp->sta[i].mac_id,
++								     grp->sta[i].mu_idx,
++								     0);
++			} else {
++				grp->mu_sta_upd_sent = true;
++				rtw89_info(rtwdev,
++					   "AP MURU: HE DL MU-MIMO 2x1+1 group 0 enabled after sounding OK (macids=%u,%u)\n",
++					   grp->sta[0].mac_id,
++					   grp->sta[1].mac_id);
++			}
 +		}
 +		return;
 +	}
@@ -1870,8 +1962,10 @@ index 0000000..e3c866e
 +	}
 +
 +	/* Ensure BFER RF LUT and MAC BF registers are initialized */
-+	if (!rtwdev->su_bfer.hw_inited)
++	if (!rtwdev->su_bfer.hw_inited) {
 +		rtw89_mac_bf_bfer_rf_init(rtwdev);
++		rtwdev->su_bfer.hw_inited = true;
++	}
 +
 +	rtw89_write32(rtwdev,
 +		      rtw89_mac_reg_by_idx(rtwdev, R_AX_BFMER_CTRL_0, mac_idx),
@@ -1927,15 +2021,14 @@ index 0000000..e3c866e
 +		goto err_cleanup;
 +	}
 +
-+	for (i = 0; i < RTW89_AP_MURU_MU_STA_NUM; i++)
-+		rtw89_ap_muru_h2c_mu_sta_upd(rtwdev, grp->sta[i].mac_id,
-+					     grp->sta[i].mu_idx,
-+					     BIT(grp->grp_id));
-+
++	/* Defer mac_mu_sta_upd until R_AX_SND_STS_BASE reports B_AX_SND_STS_OK
++	 * for both MU STAs so FW never schedules MU PPDUs with stale CSI.
++	 */
 +	grp->active = true;
-+	grp->mu_sta_upd_sent = true;
++	grp->mu_sta_upd_sent = false;
++	grp->snd_ok = false;
 +	rtw89_info(rtwdev,
-+		   "AP MURU: HE DL MU-MIMO 2x1+1 group 0 active (macids=%u,%u bw=%u)\n",
++		   "AP MURU: HE DL MU-MIMO 2x1+1 group 0 sounding started (macids=%u,%u bw=%u)\n",
 +		   c0->mac_id, c1->mac_id, bw);
 +	return;
 +
@@ -1954,6 +2047,20 @@ index 0000000..e3c866e
 +/* -------------------------------------------------------------------------
 + * DL-OFDMA (AX4RU) group lifecycle
 + * ------------------------------------------------------------------------- */
++
++static bool rtw89_ap_muru_ru_has_macid(const struct rtw89_muru_ru_grp *grp,
++				       u8 mac_id)
++{
++	int i;
++
++	if (!grp->active)
++		return false;
++	for (i = 0; i < grp->sta_cnt; i++) {
++		if (grp->mac_id[i] == mac_id)
++			return true;
++	}
++	return false;
++}
 +
 +static bool rtw89_ap_muru_ru_grp_matches(const struct rtw89_muru_ru_grp *grp,
 +					 const struct rtw89_muru_cand *const *cands,
@@ -1993,14 +2100,14 @@ index 0000000..e3c866e
 +	grp = &muru->dl_ru_grp;
 +	if (fw_ok) {
 +		for (i = 0; i < grp->sta_cnt; i++) {
-+			u32 ul_bmap = muru->ul_ru_grp.active ?
-+				      BIT(muru->ul_ru_grp.grp_id) : 0;
++			bool in_ul = rtw89_ap_muru_ru_has_macid(&muru->ul_ru_grp,
++								grp->mac_id[i]);
++			u8 ul_grpid = in_ul ? muru->ul_ru_grp.grp_id : 0;
++			u32 ul_bmap = in_ul ? BIT(ul_grpid) : 0;
 +
 +			rtw89_ap_muru_h2c_fixmode_mib(rtwdev, grp->mac_id[i],
-+						      false,
-+						      muru->ul_ru_grp.active,
-+						      0,
-+						      muru->ul_ru_grp.grp_id);
++						      false, in_ul, 0,
++						      ul_grpid);
 +			rtw89_ap_muru_h2c_rusta_info(rtwdev, grp->mac_id[i],
 +						     grp->bw, grp->avg_rssi[i],
 +						     0, ul_bmap);
@@ -2070,8 +2177,9 @@ index 0000000..e3c866e
 +		goto err_del;
 +
 +	for (i = 0; i < cnt; i++) {
-+		u32 ul_bmap = muru->ul_ru_grp.active ?
-+			      BIT(muru->ul_ru_grp.grp_id) : 0;
++		bool in_ul = rtw89_ap_muru_ru_has_macid(&muru->ul_ru_grp,
++							macids[i]);
++		u32 ul_bmap = in_ul ? BIT(muru->ul_ru_grp.grp_id) : 0;
 +
 +		ret = rtw89_ap_muru_h2c_rusta_info(rtwdev, macids[i], bw,
 +						   cands[i]->avg_rssi,
@@ -2086,13 +2194,15 @@ index 0000000..e3c866e
 +		goto err_del;
 +
 +	for (i = 0; i < cnt; i++) {
-+		ret = rtw89_ap_muru_h2c_dlmacid_cfg(rtwdev, macids[i], bw);
++		bool in_ul = rtw89_ap_muru_ru_has_macid(&muru->ul_ru_grp,
++							macids[i]);
++		u8 ul_grpid = in_ul ? muru->ul_ru_grp.grp_id : 0;
++
++		ret = rtw89_ap_muru_h2c_dlmacid_cfg(rtwdev, cands[i], bw);
 +		if (ret)
 +			goto err_del;
 +		ret = rtw89_ap_muru_h2c_fixmode_mib(rtwdev, macids[i], true,
-+						    muru->ul_ru_grp.active,
-+						    grp_id,
-+						    muru->ul_ru_grp.grp_id);
++						    in_ul, grp_id, ul_grpid);
 +		if (ret)
 +			goto err_del;
 +	}
@@ -2152,8 +2262,10 @@ index 0000000..e3c866e
 +		}
 +
 +		for (i = 0; i < grp->sta_cnt; i++) {
-+			u32 dl_bmap = muru->dl_ru_grp.active ?
-+				      BIT(muru->dl_ru_grp.grp_id) : 0;
++			bool in_dl = rtw89_ap_muru_ru_has_macid(&muru->dl_ru_grp,
++								grp->mac_id[i]);
++			u8 dl_grpid = in_dl ? muru->dl_ru_grp.grp_id : 0;
++			u32 dl_bmap = in_dl ? BIT(dl_grpid) : 0;
 +
 +			rtw89_ap_muru_h2c_ss_ul_sta_upd(rtwdev, grp->mac_id[i],
 +							false, 0);
@@ -2161,9 +2273,7 @@ index 0000000..e3c866e
 +						     grp->bw, grp->avg_rssi[i],
 +						     dl_bmap, 0);
 +			rtw89_ap_muru_h2c_fixmode_mib(rtwdev, grp->mac_id[i],
-+						      muru->dl_ru_grp.active,
-+						      false,
-+						      muru->dl_ru_grp.grp_id,
++						      in_dl, false, dl_grpid,
 +						      0);
 +		}
 +
@@ -2248,14 +2358,15 @@ index 0000000..e3c866e
 +		goto err_undo;
 +
 +	for (i = 0; i < cnt; i++) {
-+		u32 dl_bmap = muru->dl_ru_grp.active ?
-+			      BIT(muru->dl_ru_grp.grp_id) : 0;
++		bool in_dl = rtw89_ap_muru_ru_has_macid(&muru->dl_ru_grp,
++							macids[i]);
++		u8 dl_grpid = in_dl ? muru->dl_ru_grp.grp_id : 0;
++		u32 dl_bmap = in_dl ? BIT(dl_grpid) : 0;
 +
 +		rtw89_ap_muru_h2c_rusta_info(rtwdev, macids[i], bw, rssis[i],
 +					     dl_bmap, BIT(grp_id));
-+		rtw89_ap_muru_h2c_fixmode_mib(rtwdev, macids[i],
-+					      muru->dl_ru_grp.active, true,
-+					      muru->dl_ru_grp.grp_id, grp_id);
++		rtw89_ap_muru_h2c_fixmode_mib(rtwdev, macids[i], in_dl, true,
++					      dl_grpid, grp_id);
 +	}
 +	rtw89_ap_muru_h2c_swgrp_hdl(rtwdev, macids, cnt, false, 0,
 +				    true, BIT(grp_id));
@@ -2306,16 +2417,51 @@ index 0000000..e3c866e
 +	u8 ap_chanctx_idx;
 +};
 +
++static u16 rtw89_ap_muru_he_cap_from_sta(const struct ieee80211_sta_he_cap *he)
++{
++	const u8 *phy_cap = he->he_cap_elem.phy_cap_info;
++	u16 cap = 0;
++
++	if (phy_cap[0] & IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_RU_MAPPING_IN_2G)
++		cap |= BIT(0);
++	if (phy_cap[0] & IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_RU_MAPPING_IN_5G)
++		cap |= BIT(1);
++	if (phy_cap[1] & IEEE80211_HE_PHY_CAP1_LDPC_CODING_IN_PAYLOAD)
++		cap |= BIT(2);
++	if (phy_cap[2] & IEEE80211_HE_PHY_CAP2_STBC_RX_UNDER_80MHZ)
++		cap |= BIT(3);
++	if (phy_cap[7] & IEEE80211_HE_PHY_CAP7_STBC_RX_ABOVE_80MHZ)
++		cap |= BIT(4);
++	if (phy_cap[8] & IEEE80211_HE_PHY_CAP8_20MHZ_IN_40MHZ_HE_PPDU_IN_2G)
++		cap |= BIT(5);
++	if (phy_cap[8] & IEEE80211_HE_PHY_CAP8_20MHZ_IN_160MHZ_HE_PPDU)
++		cap |= BIT(6);
++	if (phy_cap[8] & IEEE80211_HE_PHY_CAP8_80MHZ_IN_160MHZ_HE_PPDU)
++		cap |= BIT(7);
++	if (phy_cap[9] & IEEE80211_HE_PHY_CAP9_RX_1024_QAM_LESS_THAN_242_TONE_RU)
++		cap |= BIT(8);
++	if (phy_cap[9] & (IEEE80211_HE_PHY_CAP9_RX_FULL_BW_SU_USING_MU_WITH_COMP_SIGB |
++			  IEEE80211_HE_PHY_CAP9_RX_FULL_BW_SU_USING_MU_WITH_NON_COMP_SIGB))
++		cap |= BIT(9);
++
++	return cap;
++}
++
 +static void rtw89_ap_muru_collect_sta_iter(void *data,
 +					   struct ieee80211_sta *sta)
 +{
 +	struct rtw89_muru_collect_ctx *ctx = data;
 +	struct rtw89_dev *rtwdev = ctx->rtwdev;
++	struct rtw89_ap_muru_info *muru = rtwdev->ap_muru;
 +	struct rtw89_sta *rtwsta = sta_to_rtwsta(sta);
 +	struct rtw89_sta_link *rtwsta_link;
 +	unsigned int link_id;
 +
 +	if (!sta->aid || sta->aid > 2007)
++		return;
++
++	/* Exclude disconnecting or power-save STAs from MU/OFDMA groups */
++	if (rtwsta->disassoc || test_bit(RTW89_REMOTE_STA_IN_PS, rtwsta->flags))
 +		return;
 +
 +	rtw89_sta_for_each_link(rtwsta, rtwsta_link, link_id) {
@@ -2324,10 +2470,13 @@ index 0000000..e3c866e
 +		const struct rtw89_chan *chan;
 +		struct ieee80211_link_sta *link_sta;
 +		struct rtw89_muru_cand *c;
++		u64 tx_b, rx_b;
 +		u8 rssi_raw;
 +
 +		if (vif->type != NL80211_IFTYPE_AP ||
 +		    rtwsta_link->mac_id >= 128)
++			continue;
++		if (rtw89_ap_twt_sta_is_active(rtwdev, rtwsta_link->mac_id))
 +			continue;
 +		if (ctx->cnt >= RTW89_AP_MURU_MAX_CAND)
 +			return;
@@ -2352,6 +2501,11 @@ index 0000000..e3c866e
 +				     IEEE80211_HE_PHY_CAP5_NG16_MU_FEEDBACK);
 +			c->ldpc = !!(phy_cap[1] &
 +				     IEEE80211_HE_PHY_CAP1_LDPC_CODING_IN_PAYLOAD);
++			c->gi_ltf_4x8 = !!(phy_cap[7] &
++					   IEEE80211_HE_PHY_CAP7_HE_SU_MU_PPDU_4XLTF_AND_08_US_GI);
++			c->gi_ltf_1x8 = !!(phy_cap[1] &
++					   IEEE80211_HE_PHY_CAP1_HE_LTF_AND_GI_FOR_HE_PPDUS_0_8US);
++			c->he_cap = rtw89_ap_muru_he_cap_from_sta(&link_sta->he_cap);
 +			c->bw = min_t(u8,
 +				      min_t(u8, chan->band_width,
 +					    link_sta->bandwidth),
@@ -2372,6 +2526,13 @@ index 0000000..e3c866e
 +		c->chanctx_idx = rtwvif_link->chanctx_idx;
 +		c->aid = sta->aid;
 +		ether_addr_copy(c->ta, vif->addr);
++
++		tx_b = atomic64_read(&rtwsta_link->muru_tx_bytes);
++		rx_b = atomic64_read(&rtwsta_link->muru_rx_bytes);
++		c->tx_active = (tx_b != muru->last_tx_bytes[c->mac_id]);
++		c->rx_active = (rx_b != muru->last_rx_bytes[c->mac_id]);
++		muru->last_tx_bytes[c->mac_id] = tx_b;
++		muru->last_rx_bytes[c->mac_id] = rx_b;
 +
 +		ctx->cnt++;
 +	}
@@ -2511,11 +2672,15 @@ index 0000000..e3c866e
 +	}
 +
 +	if (ul_ru_en) {
++		bool allow_idle_ul = muru->ul_ru_override || muru->force_sw_tx;
++
 +		for (i = 0; i < ctx.cnt && ul_ru_cnt < RTW89_AP_MURU_MAX_RU_STA;
 +		     i++) {
 +			const struct rtw89_muru_cand *c = &ctx.cands[i];
 +
 +			if (c->mac_idx != ctx.ap_mac_idx)
++				continue;
++			if (!allow_idle_ul && !c->tx_active && !c->rx_active)
 +				continue;
 +			ul_ru_cands[ul_ru_cnt++] = c;
 +		}
@@ -2658,20 +2823,6 @@ index 0000000..e3c866e
 +					     rtwvif_link->phy_idx, false);
 +}
 +
-+static bool rtw89_ap_muru_ru_has_macid(const struct rtw89_muru_ru_grp *grp,
-+				       u8 mac_id)
-+{
-+	int i;
-+
-+	if (!grp->active)
-+		return false;
-+	for (i = 0; i < grp->sta_cnt; i++) {
-+		if (grp->mac_id[i] == mac_id)
-+			return true;
-+	}
-+	return false;
-+}
-+
 +void rtw89_ap_muru_sta_remove(struct rtw89_dev *rtwdev,
 +			      struct rtw89_vif_link *rtwvif_link,
 +			      struct rtw89_sta_link *rtwsta_link)
@@ -2682,6 +2833,11 @@ index 0000000..e3c866e
 +
 +	if (!muru)
 +		return;
++
++	if (mac_id < ARRAY_SIZE(muru->last_tx_bytes)) {
++		muru->last_tx_bytes[mac_id] = 0;
++		muru->last_rx_bytes[mac_id] = 0;
++	}
 +
 +	if (muru->mu_grp.active &&
 +	    (muru->mu_grp.sta[0].mac_id == mac_id ||
@@ -2783,10 +2939,13 @@ index 0000000..e3c866e
 +	muru->ul_muedca_applied = false;
 +	muru->pause_cnt = 0;
 +	muru->orig_swtx_valid = false;
++	muru->orig_ss_9e1c_applied = false;
 +	muru->orig_tcr0_valid = false;
 +	muru->orig_bb_2250_valid = false;
 +	muru->orig_bb_429c_valid = false;
 +	muru->orig_ul_mac_valid = false;
++	memset(muru->last_tx_bytes, 0, sizeof(muru->last_tx_bytes));
++	memset(muru->last_rx_bytes, 0, sizeof(muru->last_rx_bytes));
 +}
 +
 +/* -------------------------------------------------------------------------
@@ -2797,8 +2956,10 @@ index 0000000..e3c866e
 +{
 +	static const u16 bw_mhz[] = { 20, 40, 80, 160 };
 +	struct rtw89_ap_muru_info *muru = rtwdev->ap_muru;
-+	bool running = test_bit(RTW89_FLAG_RUNNING, rtwdev->flags);
 +	bool hw_sup = rtw89_ap_muru_hw_supported(rtwdev);
++	bool hw_ok = test_bit(RTW89_FLAG_RUNNING, rtwdev->flags) &&
++		     !test_bit(RTW89_FLAG_SER_HANDLING, rtwdev->flags) &&
++		     hw_sup;
 +	char *p = buf, *end = buf + bufsz;
 +	int i;
 +
@@ -2830,7 +2991,7 @@ index 0000000..e3c866e
 +		u16 mhz = g->bw < ARRAY_SIZE(bw_mhz) ? bw_mhz[g->bw] : 0;
 +		u16 sts[RTW89_AP_MURU_MU_STA_NUM] = {};
 +
-+		if (running && hw_sup &&
++		if (hw_ok &&
 +		    !rtw89_mac_check_mac_en(rtwdev, g->mac_idx, RTW89_CMAC_SEL)) {
 +			u32 base = rtw89_mac_reg_by_idx(rtwdev, R_AX_SND_STS_BASE,
 +							g->mac_idx);
@@ -2887,7 +3048,7 @@ index 0000000..e3c866e
 +		p += scnprintf(p, end - p, "ul_ru_grp: active=0\n");
 +	}
 +
-+	if (running && hw_sup &&
++	if (hw_ok &&
 +	    !rtw89_mac_check_mac_en(rtwdev, RTW89_MAC_0, RTW89_DMAC_SEL) &&
 +	    !rtw89_mac_check_mac_en(rtwdev, muru->mac_idx, RTW89_CMAC_SEL)) {
 +		u8 mac_idx = muru->mac_idx;
@@ -2944,6 +3105,9 @@ index 0000000..e3c866e
 +			    size_t count)
 +{
 +	struct rtw89_ap_muru_info *muru = rtwdev->ap_muru;
++	bool new_force_sw_tx, new_mu_override, new_mu_en;
++	bool new_dl_ru_override, new_dl_ru_en;
++	bool new_ul_ru_override, new_ul_ru_en;
 +	char kbuf[128];
 +	char *p, *tok;
 +	bool parsed = false;
@@ -2957,6 +3121,14 @@ index 0000000..e3c866e
 +
 +	memcpy(kbuf, buf, count);
 +	kbuf[count] = '\0';
++
++	new_force_sw_tx = muru->force_sw_tx;
++	new_mu_override = muru->mu_override;
++	new_mu_en = muru->mu_en;
++	new_dl_ru_override = muru->dl_ru_override;
++	new_dl_ru_en = muru->dl_ru_en;
++	new_ul_ru_override = muru->ul_ru_override;
++	new_ul_ru_en = muru->ul_ru_en;
 +
 +	p = kbuf;
 +	while ((tok = strsep(&p, " \t\r\n,")) != NULL) {
@@ -2977,25 +3149,25 @@ index 0000000..e3c866e
 +			return ret;
 +
 +		if (!strcmp(tok, "force_sw_tx")) {
-+			muru->force_sw_tx = val;
++			new_force_sw_tx = val;
 +			parsed = true;
 +		} else if (!strcmp(tok, "mu_mimo")) {
-+			muru->mu_override = true;
-+			muru->mu_en = val;
++			new_mu_override = true;
++			new_mu_en = val;
 +			parsed = true;
 +		} else if (!strcmp(tok, "dl_ofdma")) {
-+			muru->dl_ru_override = true;
-+			muru->dl_ru_en = val;
++			new_dl_ru_override = true;
++			new_dl_ru_en = val;
 +			parsed = true;
 +		} else if (!strcmp(tok, "ul_ofdma")) {
-+			muru->ul_ru_override = true;
-+			muru->ul_ru_en = val;
++			new_ul_ru_override = true;
++			new_ul_ru_en = val;
 +			parsed = true;
 +		} else if (!strcmp(tok, "reset") && val) {
-+			muru->force_sw_tx = false;
-+			muru->mu_override = false;
-+			muru->dl_ru_override = false;
-+			muru->ul_ru_override = false;
++			new_force_sw_tx = false;
++			new_mu_override = false;
++			new_dl_ru_override = false;
++			new_ul_ru_override = false;
 +			parsed = true;
 +		} else {
 +			return -EINVAL;
@@ -3004,6 +3176,14 @@ index 0000000..e3c866e
 +
 +	if (!parsed)
 +		return -EINVAL;
++
++	muru->force_sw_tx = new_force_sw_tx;
++	muru->mu_override = new_mu_override;
++	muru->mu_en = new_mu_en;
++	muru->dl_ru_override = new_dl_ru_override;
++	muru->dl_ru_en = new_dl_ru_en;
++	muru->ul_ru_override = new_ul_ru_override;
++	muru->ul_ru_en = new_ul_ru_en;
 +
 +	rtw89_ap_muru_track(rtwdev);
 +	return count;
@@ -3126,7 +3306,7 @@ index 0000000..087e753
 +
 +#endif
 diff --git a/drivers/net/wireless/realtek/rtw89/core.c b/drivers/net/wireless/realtek/rtw89/core.c
-index 142a211..c280b25 100644
+index 519c771..789ed75 100644
 --- a/drivers/net/wireless/realtek/rtw89/core.c
 +++ b/drivers/net/wireless/realtek/rtw89/core.c
 @@ -7,6 +7,7 @@
@@ -3137,7 +3317,7 @@ index 142a211..c280b25 100644
  #include "cam.h"
  #include "chan.h"
  #include "coex.h"
-@@ -610,6 +611,7 @@ void rtw89_chip_rfk_channel(struct rtw89_dev *rtwdev,
+@@ -614,6 +615,7 @@ void rtw89_chip_rfk_channel(struct rtw89_dev *rtwdev,
  		prehdl_link = true;
  
  	rtw89_mac_bf_bfer_pause(rtwdev, true);
@@ -3145,7 +3325,7 @@ index 142a211..c280b25 100644
  
  	if (prehdl_link) {
  		rtw89_entity_force_hw(rtwdev, rtwvif_link->phy_idx);
-@@ -624,6 +626,7 @@ void rtw89_chip_rfk_channel(struct rtw89_dev *rtwdev,
+@@ -628,6 +630,7 @@ void rtw89_chip_rfk_channel(struct rtw89_dev *rtwdev,
  		rtw89_set_channel(rtwdev);
  	}
  
@@ -3153,7 +3333,7 @@ index 142a211..c280b25 100644
  	rtw89_mac_bf_bfer_pause(rtwdev, false);
  }
  
-@@ -693,12 +696,14 @@ int rtw89_set_channel(struct rtw89_dev *rtwdev)
+@@ -698,12 +701,14 @@ int rtw89_set_channel(struct rtw89_dev *rtwdev)
  	if (pause_wfo)
  		rtw89_wfo_chan_switch_pause(rtwdev, true);
  	rtw89_mac_bf_bfer_pause(rtwdev, true);
@@ -3168,7 +3348,37 @@ index 142a211..c280b25 100644
  	rtw89_mac_bf_bfer_pause(rtwdev, false);
  	if (pause_wfo)
  		rtw89_wfo_chan_switch_pause(rtwdev, false);
-@@ -6049,6 +6054,7 @@ static void rtw89_track_work(struct wiphy *wiphy, struct wiphy_work *work)
+@@ -1555,6 +1560,10 @@ static int rtw89_core_tx_write_link(struct rtw89_dev *rtwdev,
+ 		return ret;
+ 
+ 	rtw89_traffic_stats_accu(rtwdev, rtwvif, skb, true, true);
++	if (unlikely(rtw89_ap_ul_ofdma) && rtwsta_link &&
++	    skb_headlen(skb) >= sizeof(struct ieee80211_hdr_3addr) &&
++	    ieee80211_is_data_present(((const struct ieee80211_hdr *)skb->data)->frame_control))
++		atomic64_add(skb->len, &rtwsta_link->muru_tx_bytes);
+ 	rtw89_wow_parse_akm(rtwdev, skb);
+ 	rtw89_core_tx_wake(rtwdev, &tx_req);
+ 
+@@ -4917,8 +4926,17 @@ void rtw89_core_rx_pkt_hdl(struct rtw89_dev *rtwdev, const struct sk_buff *skb,
+ 	u8 macid = desc->mac_id;
+ 
+ 	if (desc->addr1_match && !desc->crc32_err && !desc->icv_err &&
+-	    skb_headlen(skb) >= sizeof(hdr->frame_control))
++	    skb_headlen(skb) >= sizeof(hdr->frame_control)) {
+ 		rtw89_ap_twt_sta_rx_announce(rtwdev, macid, hdr->frame_control);
++		if (unlikely(rtw89_ap_ul_ofdma) &&
++		    ieee80211_is_data_present(hdr->frame_control)) {
++			rcu_read_lock();
++			rtwsta_link = rtw89_assoc_link_rcu_dereference(rtwdev, macid);
++			if (rtwsta_link)
++				atomic64_add(skb->len, &rtwsta_link->muru_rx_bytes);
++			rcu_read_unlock();
++		}
++	}
+ 
+ 	if (!refcount_read(&rtwdev->refcount_ap_info))
+ 		return;
+@@ -6073,6 +6091,7 @@ static void rtw89_track_work(struct wiphy *wiphy, struct wiphy_work *work)
  	rtw89_phy_env_monitor_track(rtwdev);
  	rtw89_phy_dig(rtwdev);
  	rtw89_phy_sta_tpc_track(rtwdev);
@@ -3176,7 +3386,7 @@ index 142a211..c280b25 100644
  	rtw89_core_rfk_track(rtwdev);
  	rtw89_phy_ra_update(rtwdev);
  	rtw89_phy_cfo_track(rtwdev);
-@@ -6509,6 +6515,7 @@ int rtw89_core_sta_link_remove(struct rtw89_dev *rtwdev,
+@@ -6535,6 +6554,7 @@ int rtw89_core_sta_link_remove(struct rtw89_dev *rtwdev,
  						     rtwsta_link->tx_retry);
  	} else if (vif->type == NL80211_IFTYPE_AP || sta->tdls) {
  		if (vif->type == NL80211_IFTYPE_AP) {
@@ -3184,7 +3394,7 @@ index 142a211..c280b25 100644
  			rtw89_mac_bf_bfer_disassoc(rtwdev, rtwvif_link, rtwsta_link);
  			rtw89_phy_sta_tpc_clear_sta(rtwdev, rtwvif_link, rtwsta_link);
  			rtw89_ap_twt_sta_remove(rtwdev, rtwsta_link);
-@@ -6747,6 +6754,7 @@ static void rtw89_init_he_cap(struct rtw89_dev *rtwdev,
+@@ -6773,6 +6793,7 @@ static void rtw89_init_he_cap(struct rtw89_dev *rtwdev,
  			  IEEE80211_HE_PHY_CAP6_CODEBOOK_SIZE_75_MU |
  			  IEEE80211_HE_PHY_CAP6_TRIG_SU_BEAMFORMING_FB |
  			  IEEE80211_HE_PHY_CAP6_PARTIAL_BW_EXT_RANGE;
@@ -3192,7 +3402,7 @@ index 142a211..c280b25 100644
  	phy_cap_info[7] = IEEE80211_HE_PHY_CAP7_POWER_BOOST_FACTOR_SUPP |
  			  IEEE80211_HE_PHY_CAP7_HE_SU_MU_PPDU_4XLTF_AND_08_US_GI |
  			  IEEE80211_HE_PHY_CAP7_MAX_NC_1;
-@@ -7271,6 +7279,7 @@ void rtw89_core_stop(struct rtw89_dev *rtwdev)
+@@ -7307,6 +7328,7 @@ void rtw89_core_stop(struct rtw89_dev *rtwdev)
  	if (!test_bit(RTW89_FLAG_RUNNING, rtwdev->flags))
  		return;
  
@@ -3200,16 +3410,31 @@ index 142a211..c280b25 100644
  	rtw89_mac_bf_bfer_stop(rtwdev);
  	rtw89_ap_twt_stop(rtwdev);
  	rtw89_phy_sta_tpc_stop(rtwdev);
-@@ -7607,6 +7616,8 @@ int rtw89_core_init(struct rtw89_dev *rtwdev)
- 	rtw89_entity_init(rtwdev);
- 	rtw89_sar_init(rtwdev);
- 	rtw89_phy_ant_gain_init(rtwdev);
-+	if (rtw89_ap_muru_init(rtwdev))
-+		return -ENOMEM;
+@@ -7558,6 +7580,11 @@ int rtw89_core_init(struct rtw89_dev *rtwdev)
+ {
+ 	struct rtw89_btc *btc = &rtwdev->btc;
+ 	u8 band;
++	int ret;
++
++	ret = rtw89_ap_muru_init(rtwdev);
++	if (ret)
++		return ret;
  
- 	return 0;
- }
-@@ -7615,6 +7626,7 @@ EXPORT_SYMBOL(rtw89_core_init);
+ 	rtwdev->io = rtw89_fw_cmd_ofld_alloc_and_get_io_ops(rtwdev);
+ 
+@@ -7591,8 +7618,10 @@ int rtw89_core_init(struct rtw89_dev *rtwdev)
+ 	INIT_DELAYED_WORK(&rtwdev->forbid_ba_work, rtw89_forbid_ba_work);
+ 	wiphy_delayed_work_init(&rtwdev->antdiv_work, rtw89_phy_antdiv_work);
+ 	rtwdev->txq_wq = alloc_workqueue("rtw89_tx_wq", WQ_UNBOUND | WQ_HIGHPRI, 0);
+-	if (!rtwdev->txq_wq)
++	if (!rtwdev->txq_wq) {
++		rtw89_ap_muru_deinit(rtwdev);
+ 		return -ENOMEM;
++	}
+ 	spin_lock_init(&rtwdev->ba_lock);
+ 	spin_lock_init(&rtwdev->rpwm_lock);
+ 	rtwdev->total_sta_assoc = 0;
+@@ -7653,6 +7682,7 @@ EXPORT_SYMBOL(rtw89_core_init);
  void rtw89_core_deinit(struct rtw89_dev *rtwdev)
  {
  	rtw89_ap_twt_deinit(rtwdev);
@@ -3217,7 +3442,7 @@ index 142a211..c280b25 100644
  	rtw89_ser_deinit(rtwdev);
  	rtw89_unload_firmware(rtwdev);
  	__rtw89_fw_free_all_early_h2c(rtwdev);
-@@ -8445,6 +8457,7 @@ static void rtw89_ap_debugfs_init(struct rtw89_dev *rtwdev)
+@@ -8483,6 +8513,7 @@ static void rtw89_ap_debugfs_init(struct rtw89_dev *rtwdev)
  	debugfs_create_file("spatial_reuse", 0444, dir, rtwdev,
  			    &rtw89_ap_spatial_reuse_fops);
  	debugfs_create_file("twt", 0444, dir, rtwdev, &rtw89_ap_twt_fops);
@@ -3226,10 +3451,19 @@ index 142a211..c280b25 100644
  
  static void rtw89_ap_debugfs_exit(struct rtw89_dev *rtwdev)
 diff --git a/drivers/net/wireless/realtek/rtw89/core.h b/drivers/net/wireless/realtek/rtw89/core.h
-index ac78c69..40c552f 100644
+index a3c5b8f..5999d3f 100644
 --- a/drivers/net/wireless/realtek/rtw89/core.h
 +++ b/drivers/net/wireless/realtek/rtw89/core.h
-@@ -6494,6 +6494,7 @@ struct rtw89_io_ops {
+@@ -3634,6 +3634,8 @@ struct rtw89_sta_link {
+ 	u8 tpc_lv;
+ 	s8 tpc_cap_dbm;
+ 	s8 tpc_last_rssi;
++	atomic64_t muru_tx_bytes;
++	atomic64_t muru_rx_bytes;
+ };
+ 
+ #define RTW89_EFUSE_SN_LEN 5
+@@ -6500,6 +6502,7 @@ struct rtw89_io_ops {
  };
  
  struct rtw89_factory_cal;
@@ -3237,12 +3471,12 @@ index ac78c69..40c552f 100644
  
  #define RTW89_AP_SU_BFER_MAX_SLOTS 4
  #define RTW89_AP_SU_BFER_PERIOD_MS 40
-@@ -6701,6 +6702,7 @@ struct rtw89_dev {
+@@ -6712,6 +6715,7 @@ struct rtw89_dev {
  	struct rtw89_su_bfer_info su_bfer;
  	struct rtw89_ap_sr_info ap_sr;
  	struct rtw89_ap_twt ap_twt;
 +	struct rtw89_ap_muru_info *ap_muru;
- 	bool sta_tpc_master_en;
+ 	u8 sta_tpc_master_mask;
  #if defined(CONFIG_DEBUG_FS) && !defined(CPTCFG_RTW89_DEBUGFS)
  	struct dentry *ap_debugfs_dir;
 diff --git a/drivers/net/wireless/realtek/rtw89/debug.c b/drivers/net/wireless/realtek/rtw89/debug.c
@@ -3305,7 +3539,7 @@ index c39d744..f485b4e 100644
  
  void rtw89_debugfs_init(struct rtw89_dev *rtwdev)
 diff --git a/drivers/net/wireless/realtek/rtw89/mac80211.c b/drivers/net/wireless/realtek/rtw89/mac80211.c
-index 9c1cec9..2b0157b 100644
+index 4ae2b39..c002273 100644
 --- a/drivers/net/wireless/realtek/rtw89/mac80211.c
 +++ b/drivers/net/wireless/realtek/rtw89/mac80211.c
 @@ -6,6 +6,7 @@
@@ -3316,7 +3550,7 @@ index 9c1cec9..2b0157b 100644
  #include "cam.h"
  #include "chan.h"
  #include "coex.h"
-@@ -1115,6 +1116,7 @@ static int rtw89_ops_start_ap(struct ieee80211_hw *hw,
+@@ -1186,6 +1187,7 @@ static int rtw89_ops_start_ap(struct ieee80211_hw *hw,
  
  	rtw89_queue_chanctx_work(rtwdev);
  	rtw89_wfo_vif_up(rtwdev, vif);
@@ -3324,7 +3558,7 @@ index 9c1cec9..2b0157b 100644
  	rtw89_complete_dfs_offload_cac(rtwdev, vif, link_conf, rtwvif_link,
  				       true);
  
-@@ -1139,6 +1141,7 @@ void rtw89_ops_stop_ap(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+@@ -1214,6 +1216,7 @@ void rtw89_ops_stop_ap(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
  		return;
  	}
  
@@ -3332,7 +3566,7 @@ index 9c1cec9..2b0157b 100644
  	rtw89_wfo_vif_down(rtwdev, vif);
  	rtw89_ap_twt_vif_stop(rtwdev, rtwvif_link);
  
-@@ -1892,6 +1895,7 @@ static int rtw89_ops_post_channel_switch(struct ieee80211_hw *hw,
+@@ -1972,6 +1975,7 @@ static int rtw89_ops_post_channel_switch(struct ieee80211_hw *hw,
  	rtw89_wfo_csa_block_tx(rtwdev, vif, false);
  	rtw89_wfo_chan_switch_pause(rtwdev, false);
  	rtw89_mac_bf_bfer_refresh_all(rtwdev);
@@ -3376,3 +3610,39 @@ index 4c825b8..be8bed5 100644
  
  #define R_AX_PATH_COM0 0xD800
  #define AX_PATH_COM0_DFVAL 0x00000000
+diff --git a/drivers/net/wireless/realtek/rtw89/wfo.c b/drivers/net/wireless/realtek/rtw89/wfo.c
+index 4eb2d61..05f0ca6 100644
+--- a/drivers/net/wireless/realtek/rtw89/wfo.c
++++ b/drivers/net/wireless/realtek/rtw89/wfo.c
+@@ -23,6 +23,7 @@
+ #error "<linux/rtl9617c-wfo.h> is older than WFO ABI 0x00010003; refresh kernel build tree (make target/linux/clean && make target/linux/compile) or sync target/linux/taurus/files-6.18/include/linux/rtl9617c-wfo.h"
+ #endif
+ 
++#include "ap_muru.h"
+ #include "chan.h"
+ #include "core.h"
+ #include "debug.h"
+@@ -1307,6 +1308,13 @@ static void rtw89_wfo_host_rx_shortcut_sync(void *host_ctx,
+ 		ieee80211_rx_shortcut_sync(sta, key, tid, sn, pn,
+ 					   min_t(u32, frames, 2048));
+ 		ieee80211_rx_shortcut_account(sta, tid, frames, msdus, bytes);
++		if (unlikely(rtw89_ap_ul_ofdma) && bytes) {
++			struct rtw89_sta_link *rtwsta_link =
++				rtw89_get_designated_link(sta_to_rtwsta(sta));
++
++			if (rtwsta_link)
++				atomic64_add(bytes, &rtwsta_link->muru_rx_bytes);
++		}
+ 		if (bytes &&
+ 		    wiphy_ext_feature_isset(wfo->rtwdev->hw->wiphy,
+ 					    NL80211_EXT_FEATURE_AIRTIME_FAIRNESS) &&
+@@ -1473,6 +1481,9 @@ static void rtw89_wfo_host_account_ni_tx_airtime(void *host_ctx,
+ 		struct rtw89_sta *rtwsta = sta_to_rtwsta(sta);
+ 		struct rtw89_sta_link *rtwsta_link = rtw89_get_designated_link(rtwsta);
+ 
++		if (unlikely(rtw89_ap_ul_ofdma) && rtwsta_link)
++			atomic64_add(bytes, &rtwsta_link->muru_tx_bytes);
++
+ 		bit_rate = rtwsta_link ?
+ 			   READ_ONCE(rtwsta_link->ra_report.bit_rate) : 0;
+ 		if (!bit_rate)

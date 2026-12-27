@@ -9,7 +9,7 @@ lookup, and recalculate the TX power on conf/bss power changes.
 Signed-off-by: lyq1996 <lyq123233@163.com>
 
 diff --git a/drivers/net/wireless/realtek/rtw89/core.c b/drivers/net/wireless/realtek/rtw89/core.c
-index 00147c0..50cd200 100644
+index d9baa2f..4181064 100644
 --- a/drivers/net/wireless/realtek/rtw89/core.c
 +++ b/drivers/net/wireless/realtek/rtw89/core.c
 @@ -486,6 +486,45 @@ void rtw89_core_set_chip_txpwr(struct rtw89_dev *rtwdev)
@@ -58,7 +58,7 @@ index 00147c0..50cd200 100644
  void rtw89_chip_rfk_channel(struct rtw89_dev *rtwdev,
  			    struct rtw89_vif_link *rtwvif_link)
  {
-@@ -6931,6 +6970,7 @@ int rtw89_core_init(struct rtw89_dev *rtwdev)
+@@ -6943,6 +6982,7 @@ int rtw89_core_init(struct rtw89_dev *rtwdev)
  	spin_lock_init(&rtwdev->ba_lock);
  	spin_lock_init(&rtwdev->rpwm_lock);
  	rtwdev->total_sta_assoc = 0;
@@ -66,7 +66,7 @@ index 00147c0..50cd200 100644
  
  	rtw89_init_wait(&rtwdev->mcc.wait);
  	rtw89_init_wait(&rtwdev->mlo.wait);
-@@ -6998,6 +7038,7 @@ void rtw89_core_scan_start(struct rtw89_dev *rtwdev, struct rtw89_vif_link *rtwv
+@@ -7010,6 +7050,7 @@ void rtw89_core_scan_start(struct rtw89_dev *rtwdev, struct rtw89_vif_link *rtwv
  						       rtwvif_link->chanctx_idx);
  	struct rtw89_bb_ctx *bb = rtw89_get_bb_ctx(rtwdev, rtwvif_link->phy_idx);
  
@@ -74,7 +74,7 @@ index 00147c0..50cd200 100644
  	rtwdev->scanning = true;
  
  	ether_addr_copy(rtwvif_link->mac_addr, mac_addr);
-@@ -7045,6 +7086,9 @@ void rtw89_core_scan_complete(struct rtw89_dev *rtwdev,
+@@ -7057,6 +7098,9 @@ void rtw89_core_scan_complete(struct rtw89_dev *rtwdev,
  				    "scan send null-0 failed: %d\n", ret);
  	}
  
@@ -84,7 +84,7 @@ index 00147c0..50cd200 100644
  	rtwdev->scanning = false;
  	rtw89_for_each_active_bb(rtwdev, bb)
  		bb->dig.bypass_dig = true;
-@@ -7594,9 +7638,6 @@ struct rtw89_dev *rtw89_alloc_ieee80211_hw(struct device *device,
+@@ -7606,9 +7650,6 @@ struct rtw89_dev *rtw89_alloc_ieee80211_hw(struct device *device,
  		ops->cancel_remain_on_channel = NULL;
  	}
  
@@ -95,10 +95,10 @@ index 00147c0..50cd200 100644
  	hw = ieee80211_alloc_hw(driver_data_size, ops);
  	if (!hw)
 diff --git a/drivers/net/wireless/realtek/rtw89/core.h b/drivers/net/wireless/realtek/rtw89/core.h
-index 5547888..031c6c6 100644
+index 4489ed5..0a765f8 100644
 --- a/drivers/net/wireless/realtek/rtw89/core.h
 +++ b/drivers/net/wireless/realtek/rtw89/core.h
-@@ -5942,6 +5942,15 @@ struct rtw89_nhm_report {
+@@ -5947,6 +5947,15 @@ struct rtw89_nhm_report {
  	u8 noise;
  };
  
@@ -114,7 +114,7 @@ index 5547888..031c6c6 100644
  #define RTW89_FAHM_TH_NUM 11
  #define RTW89_FAHM_RPT_NUM 12
  #define RTW89_IFS_CLM_NUM 4
-@@ -5983,6 +5992,9 @@ struct rtw89_env_monitor_info {
+@@ -5988,6 +5997,9 @@ struct rtw89_env_monitor_info {
  	u8 nhm_th[RTW89_NHM_RPT_NUM];
  	struct rtw89_nhm_report *nhm_his[RTW89_BAND_NUM];
  	struct list_head nhm_rpt_list;
@@ -124,7 +124,7 @@ index 5547888..031c6c6 100644
  	u8 edcca_clm_ratio;
  };
  
-@@ -6545,6 +6557,7 @@ struct rtw89_dev {
+@@ -6550,6 +6562,7 @@ struct rtw89_dev {
  	struct rtw89_sar_info sar;
  	struct rtw89_tas_info tas;
  	struct rtw89_ant_gain_info ant_gain;
@@ -132,7 +132,7 @@ index 5547888..031c6c6 100644
  
  	struct rtw89_btc btc;
  	enum rtw89_ps_mode ps_mode;
-@@ -8151,6 +8164,8 @@ struct rtw89_sta_link *rtw89_sta_set_link(struct rtw89_sta *rtwsta,
+@@ -8156,6 +8169,8 @@ struct rtw89_sta_link *rtw89_sta_set_link(struct rtw89_sta *rtwsta,
  					  unsigned int link_id);
  void rtw89_sta_unset_link(struct rtw89_sta *rtwsta, unsigned int link_id);
  void rtw89_core_set_chip_txpwr(struct rtw89_dev *rtwdev);
@@ -142,7 +142,7 @@ index 5547888..031c6c6 100644
  			    struct rtw89_vif_link *rtwvif_link);
  const struct rtw89_6ghz_span *
 diff --git a/drivers/net/wireless/realtek/rtw89/mac80211.c b/drivers/net/wireless/realtek/rtw89/mac80211.c
-index aade5c5..1df734d 100644
+index f5fb672..81722de 100644
 --- a/drivers/net/wireless/realtek/rtw89/mac80211.c
 +++ b/drivers/net/wireless/realtek/rtw89/mac80211.c
 @@ -87,10 +87,19 @@ static int rtw89_ops_config(struct ieee80211_hw *hw, int radio_idx, u32 changed)
@@ -173,7 +173,7 @@ index aade5c5..1df734d 100644
  	rtw89_recalc_lps(rtwdev);
  	rtw89_enter_ips_by_hwflags(rtwdev);
  }
-@@ -795,6 +805,9 @@ static void rtw89_ops_link_info_changed(struct ieee80211_hw *hw,
+@@ -802,6 +812,9 @@ static void rtw89_ops_link_info_changed(struct ieee80211_hw *hw,
  
  	if (changed & BSS_CHANGED_TPE)
  		rtw89_reg_6ghz_recalc(rtwdev, rtwvif_link, true);
@@ -183,23 +183,23 @@ index aade5c5..1df734d 100644
  }
  
  static int rtw89_ops_start_ap(struct ieee80211_hw *hw,
-@@ -831,6 +844,7 @@ static int rtw89_ops_start_ap(struct ieee80211_hw *hw,
- 	rtw89_fw_h2c_role_maintain(rtwdev, rtwvif_link, NULL, RTW89_ROLE_TYPE_CHANGE);
- 	rtw89_fw_h2c_join_info(rtwdev, rtwvif_link, NULL, true);
- 	rtw89_fw_h2c_cam(rtwdev, rtwvif_link, NULL, NULL, RTW89_ROLE_TYPE_CHANGE);
+@@ -863,6 +876,7 @@ static int rtw89_ops_start_ap(struct ieee80211_hw *hw,
+ 	if (ret)
+ 		return ret;
+ 
 +	rtw89_core_recalc_txpwr(rtwdev);
  	rtw89_chip_rfk_channel(rtwdev, rtwvif_link);
  
  	if (RTW89_CHK_FW_FEATURE(NOTIFY_AP_INFO, &rtwdev->fw)) {
-@@ -868,6 +882,7 @@ void rtw89_ops_stop_ap(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
- 	rtw89_mac_stop_ap(rtwdev, rtwvif_link);
- 	rtw89_chip_h2c_assoc_cmac_tbl(rtwdev, rtwvif_link, NULL);
+@@ -906,6 +920,7 @@ void rtw89_ops_stop_ap(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
  	rtw89_fw_h2c_join_info(rtwdev, rtwvif_link, NULL, true);
+ 
+ 	rtw89_reg_6ghz_recalc(rtwdev, rtwvif_link, false);
 +	rtw89_core_recalc_txpwr(rtwdev);
  }
  
  static int rtw89_ops_set_tim(struct ieee80211_hw *hw, struct ieee80211_sta *sta,
-@@ -1943,33 +1958,73 @@ static int rtw89_ops_get_survey(struct ieee80211_hw *hw, int idx,
+@@ -1981,33 +1996,73 @@ static int rtw89_ops_get_survey(struct ieee80211_hw *hw, int idx,
  {
  	struct ieee80211_conf *conf = &hw->conf;
  	struct rtw89_dev *rtwdev = hw->priv;
@@ -289,7 +289,7 @@ index aade5c5..1df734d 100644
  }
  
  static void rtw89_ops_rfkill_poll(struct ieee80211_hw *hw)
-@@ -1985,6 +2040,38 @@ static void rtw89_ops_rfkill_poll(struct ieee80211_hw *hw)
+@@ -2023,6 +2078,38 @@ static void rtw89_ops_rfkill_poll(struct ieee80211_hw *hw)
  	rtw89_core_rfkill_poll(rtwdev, false);
  }
  
@@ -328,7 +328,7 @@ index aade5c5..1df734d 100644
  const struct ieee80211_ops rtw89_ops = {
  	.tx			= rtw89_ops_tx,
  	.wake_tx_queue		= rtw89_ops_wake_tx_queue,
-@@ -2011,6 +2098,7 @@ const struct ieee80211_ops rtw89_ops = {
+@@ -2049,6 +2136,7 @@ const struct ieee80211_ops rtw89_ops = {
  	.set_bitrate_mask	= rtw89_ops_set_bitrate_mask,
  	.set_antenna		= rtw89_ops_set_antenna,
  	.get_antenna		= rtw89_ops_get_antenna,
@@ -337,10 +337,10 @@ index aade5c5..1df734d 100644
  	.sw_scan_complete	= rtw89_ops_sw_scan_complete,
  	.reconfig_complete	= rtw89_ops_reconfig_complete,
 diff --git a/drivers/net/wireless/realtek/rtw89/phy.c b/drivers/net/wireless/realtek/rtw89/phy.c
-index 759be4d..1eb569b 100644
+index d1b6e70..5db3208 100644
 --- a/drivers/net/wireless/realtek/rtw89/phy.c
 +++ b/drivers/net/wireless/realtek/rtw89/phy.c
-@@ -2567,6 +2567,16 @@ static bool rtw89_phy_validate_txpwr_limit_bw(struct rtw89_dev *rtwdev,
+@@ -2584,6 +2584,16 @@ static bool rtw89_phy_validate_txpwr_limit_bw(struct rtw89_dev *rtwdev,
  	}
  }
  
@@ -357,7 +357,7 @@ index 759be4d..1eb569b 100644
  s8 rtw89_phy_read_txpwr_limit(struct rtw89_dev *rtwdev, u8 band,
  			      u8 bw, u8 ntx, u8 rs, u8 bf, u8 ch)
  {
-@@ -2589,6 +2599,7 @@ s8 rtw89_phy_read_txpwr_limit(struct rtw89_dev *rtwdev, u8 band,
+@@ -2606,6 +2616,7 @@ s8 rtw89_phy_read_txpwr_limit(struct rtw89_dev *rtwdev, u8 band,
  		.center_freq = freq,
  		.ntx = ntx,
  	};
@@ -365,7 +365,7 @@ index 759be4d..1eb569b 100644
  	s8 cstr;
  
  	if (!rtw89_phy_validate_txpwr_limit_bw(rtwdev, band, bw)) {
-@@ -2618,6 +2629,8 @@ s8 rtw89_phy_read_txpwr_limit(struct rtw89_dev *rtwdev, u8 band,
+@@ -2635,6 +2646,8 @@ s8 rtw89_phy_read_txpwr_limit(struct rtw89_dev *rtwdev, u8 band,
  		lmt = (*rule_5ghz->lmt)[bw][ntx][rs][bf][RTW89_WW][ch_idx];
  		break;
  	case RTW89_BAND_6G:
@@ -374,7 +374,7 @@ index 759be4d..1eb569b 100644
  		if (has_ant_gain)
  			da_lmt = (*rule_da_6ghz->lmt)[bw][ntx][rs][bf][regd][reg6][ch_idx];
  
-@@ -2641,8 +2654,9 @@ s8 rtw89_phy_read_txpwr_limit(struct rtw89_dev *rtwdev, u8 band,
+@@ -2658,8 +2671,9 @@ s8 rtw89_phy_read_txpwr_limit(struct rtw89_dev *rtwdev, u8 band,
  	lmt = rtw89_phy_txpwr_rf_to_mac(rtwdev, min(lmt + offset, da_lmt));
  	sar = rtw89_query_sar(rtwdev, &sar_parm);
  	cstr = rtw89_phy_get_tpe_constraint(rtwdev, band);
@@ -385,7 +385,7 @@ index 759be4d..1eb569b 100644
  }
  EXPORT_SYMBOL(rtw89_phy_read_txpwr_limit);
  
-@@ -2874,6 +2888,7 @@ s8 rtw89_phy_read_txpwr_limit_ru(struct rtw89_dev *rtwdev, u8 band,
+@@ -2891,6 +2905,7 @@ s8 rtw89_phy_read_txpwr_limit_ru(struct rtw89_dev *rtwdev, u8 band,
  		.center_freq = freq,
  		.ntx = ntx,
  	};
@@ -393,7 +393,7 @@ index 759be4d..1eb569b 100644
  	s8 cstr;
  
  	switch (band) {
-@@ -2898,6 +2913,8 @@ s8 rtw89_phy_read_txpwr_limit_ru(struct rtw89_dev *rtwdev, u8 band,
+@@ -2915,6 +2930,8 @@ s8 rtw89_phy_read_txpwr_limit_ru(struct rtw89_dev *rtwdev, u8 band,
  		lmt_ru = (*rule_5ghz->lmt_ru)[ru][ntx][RTW89_WW][ch_idx];
  		break;
  	case RTW89_BAND_6G:
@@ -402,7 +402,7 @@ index 759be4d..1eb569b 100644
  		if (has_ant_gain)
  			da_lmt_ru = (*rule_da_6ghz->lmt_ru)[ru][ntx][regd][reg6][ch_idx];
  
-@@ -2921,8 +2938,9 @@ s8 rtw89_phy_read_txpwr_limit_ru(struct rtw89_dev *rtwdev, u8 band,
+@@ -2938,8 +2955,9 @@ s8 rtw89_phy_read_txpwr_limit_ru(struct rtw89_dev *rtwdev, u8 band,
  	lmt_ru = rtw89_phy_txpwr_rf_to_mac(rtwdev, min(lmt_ru + offset, da_lmt_ru));
  	sar = rtw89_query_sar(rtwdev, &sar_parm);
  	cstr = rtw89_phy_get_tpe_constraint(rtwdev, band);
@@ -413,7 +413,7 @@ index 759be4d..1eb569b 100644
  }
  
  static void
-@@ -6944,15 +6962,164 @@ static int rtw89_phy_ifs_clm_set(struct rtw89_dev *rtwdev,
+@@ -6961,15 +6979,164 @@ static int rtw89_phy_ifs_clm_set(struct rtw89_dev *rtwdev,
  	return 0;
  }
  
@@ -579,7 +579,7 @@ index 759be4d..1eb569b 100644
  		rtw89_debug(rtwdev, RTW89_DBG_PHY_TRACK,
  			    "CCX in manual ctrl\n");
  		return;
-@@ -6962,8 +7129,11 @@ static void __rtw89_phy_env_monitor_track(struct rtw89_dev *rtwdev,
+@@ -6979,8 +7146,11 @@ static void __rtw89_phy_env_monitor_track(struct rtw89_dev *rtwdev,
  		    "BB-%d env_monitor track\n", bb->phy_idx);
  
  	/* only ifs_clm for now */
@@ -592,7 +592,7 @@ index 759be4d..1eb569b 100644
  
  	if (rtw89_phy_edcca_clm_get_result(rtwdev, bb))
  		env->ccx_watchdog_result |= RTW89_PHY_ENV_MON_EDCCA_CLM;
-@@ -8203,15 +8373,19 @@ static void __rtw89_phy_dm_init_data(struct rtw89_dev *rtwdev, struct rtw89_bb_c
+@@ -8220,15 +8390,19 @@ static void __rtw89_phy_dm_init_data(struct rtw89_dev *rtwdev, struct rtw89_bb_c
  	enum nl80211_band band;
  	u8 idx;
  

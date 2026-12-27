@@ -10,10 +10,11 @@ descriptor path instead of ignoring them.
 Signed-off-by: lyq1996 <lyq123233@163.com>
 
 diff --git a/drivers/net/wireless/realtek/rtw89/cam.c b/drivers/net/wireless/realtek/rtw89/cam.c
-index 7c62ece..6f56223 100644
+index 7c62ece..d10db1b 100644
 --- a/drivers/net/wireless/realtek/rtw89/cam.c
 +++ b/drivers/net/wireless/realtek/rtw89/cam.c
-@@ -515,6 +515,9 @@ int rtw89_cam_sec_key_add(struct rtw89_dev *rtwdev,
+@@ -514,7 +514,10 @@ int rtw89_cam_sec_key_add(struct rtw89_dev *rtwdev,
+ 		ext_key = true;
  		break;
  	case WLAN_CIPHER_SUITE_AES_CMAC:
 +		if (vif->type == NL80211_IFTYPE_AP)
@@ -24,7 +25,7 @@ index 7c62ece..6f56223 100644
  	default:
  		return -EOPNOTSUPP;
 diff --git a/drivers/net/wireless/realtek/rtw89/core.c b/drivers/net/wireless/realtek/rtw89/core.c
-index 68dad60..00147c0 100644
+index e45667c..d9baa2f 100644
 --- a/drivers/net/wireless/realtek/rtw89/core.c
 +++ b/drivers/net/wireless/realtek/rtw89/core.c
 @@ -639,7 +639,7 @@ rtw89_core_tx_update_ampdu_info(struct rtw89_dev *rtwdev,
@@ -113,7 +114,7 @@ index 68dad60..00147c0 100644
  }
  
  static void
-@@ -1082,7 +1091,7 @@ out:
+@@ -1084,7 +1093,7 @@ out:
  	return rate;
  }
  
@@ -122,7 +123,7 @@ index 68dad60..00147c0 100644
  rtw89_core_tx_update_data_info(struct rtw89_dev *rtwdev,
  			       struct rtw89_core_tx_request *tx_req)
  {
-@@ -1092,6 +1101,7 @@ rtw89_core_tx_update_data_info(struct rtw89_dev *rtwdev,
+@@ -1094,6 +1103,7 @@ rtw89_core_tx_update_data_info(struct rtw89_dev *rtwdev,
  	struct sk_buff *skb = tx_req->skb;
  	u8 tid, tid_indicate;
  	u8 qsel, ch_dma;
@@ -130,7 +131,7 @@ index 68dad60..00147c0 100644
  
  	tid = skb->priority & IEEE80211_QOS_CTL_TAG1D_MASK;
  	tid_indicate = rtw89_core_get_tid_indicate(rtwdev, tid);
-@@ -1111,10 +1121,15 @@ rtw89_core_tx_update_data_info(struct rtw89_dev *rtwdev,
+@@ -1113,10 +1123,15 @@ rtw89_core_tx_update_data_info(struct rtw89_dev *rtwdev,
  	/* enable wd_info for AMPDU */
  	desc_info->en_wd_info = true;
  
@@ -148,7 +149,7 @@ index 68dad60..00147c0 100644
  }
  
  static enum btc_pkt_type
-@@ -1224,7 +1239,7 @@ static void rtw89_core_tx_update_injection(struct rtw89_dev *rtwdev,
+@@ -1226,7 +1241,7 @@ static void rtw89_core_tx_update_injection(struct rtw89_dev *rtwdev,
  	}
  }
  
@@ -157,7 +158,7 @@ index 68dad60..00147c0 100644
  rtw89_core_tx_update_desc_info(struct rtw89_dev *rtwdev,
  			       struct rtw89_core_tx_request *tx_req)
  {
-@@ -1237,12 +1252,13 @@ rtw89_core_tx_update_desc_info(struct rtw89_dev *rtwdev,
+@@ -1239,12 +1254,13 @@ rtw89_core_tx_update_desc_info(struct rtw89_dev *rtwdev,
  	bool upd_wlan_hdr = false;
  	bool is_bmc;
  	u16 seq;
@@ -172,7 +173,7 @@ index 68dad60..00147c0 100644
  	}
  
  	tx_req->tx_type = rtw89_core_get_tx_type(rtwdev, skb);
-@@ -1272,10 +1288,14 @@ rtw89_core_tx_update_desc_info(struct rtw89_dev *rtwdev,
+@@ -1274,10 +1290,14 @@ rtw89_core_tx_update_desc_info(struct rtw89_dev *rtwdev,
  
  	switch (tx_req->tx_type) {
  	case RTW89_CORE_TX_TYPE_MGMT:
@@ -189,7 +190,7 @@ index 68dad60..00147c0 100644
  		pkt_type = rtw89_core_tx_btc_spec_pkt_notify(rtwdev, tx_req);
  		rtw89_core_tx_update_he_qos_htc(rtwdev, tx_req, pkt_type);
  		rtw89_core_tx_update_ampdu_info(rtwdev, tx_req, pkt_type);
-@@ -1287,6 +1307,8 @@ rtw89_core_tx_update_desc_info(struct rtw89_dev *rtwdev,
+@@ -1289,6 +1309,8 @@ rtw89_core_tx_update_desc_info(struct rtw89_dev *rtwdev,
  
  	if (unlikely(info->flags & IEEE80211_TX_CTL_INJECTED))
  		rtw89_core_tx_update_injection(rtwdev, tx_req, info);
@@ -198,7 +199,7 @@ index 68dad60..00147c0 100644
  }
  
  static void rtw89_tx_wait_work(struct wiphy *wiphy, struct wiphy_work *work)
-@@ -1394,9 +1416,12 @@ static int rtw89_core_tx_write_link(struct rtw89_dev *rtwdev,
+@@ -1396,9 +1418,12 @@ static int rtw89_core_tx_write_link(struct rtw89_dev *rtwdev,
  	tx_req.rtwsta_link = rtwsta_link;
  	tx_req.with_wait = !!wait;
  
