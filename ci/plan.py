@@ -21,8 +21,10 @@ def plan(env):
     batch = src == 'release'
     if not re.fullmatch(r'release|master|personal|(?:experimental|fix)/[A-Za-z0-9_-]+|wfo/experimental/[A-Za-z0-9_-]+', src):
         raise ValueError('Invalid source')
-    if dev not in ('asic','fpga','pt1570-h10-ct','both') or kind not in ('image','wfo','pe'):
+    if dev not in ('asic','fpga','pt1570-h10-ct','both') or kind not in ('image','wifi','wfo','pe','fttr'):
         raise ValueError('Invalid target')
+    if kind == 'fttr' and (dev == 'pt1570-h10-ct' or src.startswith('wfo/')):
+        raise ValueError('FTTR requires a TYFZA1 firmware source')
     if batch and (dev != 'both' or kind != 'image' or revision):
         raise ValueError('A release requires all three boards, mode=image and no revision override')
     if revision and not re.fullmatch('[a-f0-9]{40}', revision):
@@ -98,7 +100,7 @@ def plan(env):
     if not all(re.fullmatch('[a-f0-9]{40}',s) for s in hashes):
         raise ValueError('Invalid lock')
     digest=hashlib.sha256(json.dumps([refs,spec],sort_keys=True).encode())
-    for file in ['ci/common.config','ci/build.sh','ci/apply-wfo.sh','ci/plan.py','ci/index.py']:
+    for file in ['ci/common.config','ci/build.sh','ci/cache.sh','ci/apply-wfo.sh','ci/plan.py','ci/index.py']:
         digest.update(Path(file).read_bytes())
     ident=digest.hexdigest()
     skip=False

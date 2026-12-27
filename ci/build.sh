@@ -4,6 +4,8 @@ trap 'echo "::error::build.sh failed at line $LINENO for $DEVICE ($1)"' ERR
 root=$GITHUB_WORKSPACE
 cd "$root/src"
 export TZ=UTC LC_ALL=C CCACHE_DIR="$PWD/.ccache" CCACHE_MAXSIZE=1G
+export CCACHE_COMPRESS=1 CCACHE_COMPRESSLEVEL=6 CCACHE_COMPILERCHECK=content
+export SCCACHE_DIR="$PWD/.sccache" SCCACHE_CACHE_SIZE=400M SCCACHE_SERVER_UDS="$PWD/tmp/sccache.sock"
 case "$DEVICE" in
   fpga) board=tianyi_tyfza1_4ge; family=tyfza1 ;;
   asic) board=tianyi_tyfza1_4ge_asic; family=tyfza1 ;;
@@ -18,6 +20,8 @@ if [[ ! -f target/linux/taurus/Makefile && -f target/linux/rtl9617c/Makefile ]];
 fi
 platform="target/linux/$target"
 [[ -f $platform/Makefile ]]
+pe=feeds/rtl9617c/rtl9617c-wfo
+fttr=feeds/rtl9617c/openwrt-fttr
 required=(kmod-rtl9617c-wfo rtl9617c-wfo-firmware wpad-mbedtls luci)
 if [[ $CHANNEL == Personal ]]; then
   required+=(luci-app-tyf-update luci-theme-argon iperf3 htop tcpdump-mini)
@@ -27,6 +31,15 @@ if [[ $1 == config ]]; then
   [[ $(git rev-parse HEAD) == $(jq -r .source <<<"$PLAN") ]]
   echo "$PLAN" | jq . > "$out/lock.json"
   jq -r '.feeds|to_entries[]|"src-git \(.key) \(.value[0])^\(.value[1])"' <<<"$PLAN" > feeds.conf
+  if [[ $MODE == pe ]]; then
+    # Only the locked PE tree and the matching kernel layout headers are used.
+    git init -q "$pe"
+    git -C "$pe" fetch --depth=1 --no-tags "$(jq -r '.components["rtl9617c-wfo"].url' <<<"$PLAN")" "$(jq -r .wfo <<<"$PLAN")"
+    git -C "$pe" checkout -q --detach FETCH_HEAD
+    [[ $(git -C "$pe" rev-parse HEAD) == $(jq -r .wfo <<<"$PLAN") ]]
+    if [[ $CHANNEL == Personal ]]; then bash "$root/ci/apply-wfo.sh" "$pe" "$out"; fi
+    exit 0
+  fi
   git config --global submodule.fetchJobs 4
   for pass in 1 2 3; do ./scripts/feeds update -a && break; [[ $pass != 3 ]] || exit 1; done
   while read -r method name url; do
@@ -42,17 +55,24 @@ if [[ $1 == config ]]; then
     [[ $(git -C "$module" rev-parse HEAD) == "$want" ]]
     echo "Locked $path at $want"
   done < <(jq -r '.components|to_entries[]|[.key,.value.url,.value.baseline,.value.sha]|@tsv' <<<"$PLAN")
-  pe=feeds/rtl9617c/rtl9617c-wfo
   if [[ $CHANNEL == Personal ]]; then
     bash "$root/ci/apply-wfo.sh" "$pe" "$out"
   fi
   git -C feeds/rtl9617c submodule status --recursive > "$out/submodules.txt"
   [[ $(wc -l < "$out/submodules.txt") -ge $(jq '.components|length' <<<"$PLAN") ]]
-  ./scripts/feeds update -i rtl9617c
-  # Use the matching rustup toolchain for this feed revision, without
-  # depending on expired LLVM artifacts or rebuilding LLVM for each board.
+  # Older FTTR feeds unconditionally pull rust/host. Use the tree's Rust
+  # package helpers and a self-contained libstd for the standalone binaries.
   rust=feeds/packages/lang/rust/Makefile
-  if grep -q '^PKG_VERSION:=1[.]96[.]1$' "$rust" && grep -q '^define Host/Compile$' "$rust"; then
+  if [[ -f include/rust-package.mk && -f tools/rust/Makefile ]]; then
+    if ! grep -Fq 'include $(INCLUDE_DIR)/rust-package.mk' "$fttr/fttr/Makefile"; then
+      grep -Fxq 'include $(TOPDIR)/feeds/packages/lang/rust/rust-package.mk' "$fttr/fttr/Makefile"
+      sed -i -e '/^PKG_BUILD_DEPENDS:=rust\/host$/d' \
+        -e 's|^include $(TOPDIR)/feeds/packages/lang/rust/rust-package.mk$|RUST_PREFER_DYNAMIC:=0\ninclude $(INCLUDE_DIR)/rust-package.mk|' \
+        -e 's/$(RUST_ARCH_DEPENDS)/$(RUST_PKG_DEPENDS)/g' \
+        -e 's/$(CARGO_PKG_VARS) cargo fetch/$(CARGO_PKG_VARS) $(CARGO) fetch/' "$fttr/fttr/Makefile"
+      git -C "$fttr" diff -- fttr/Makefile > "$out/rust-host.patch"
+    fi
+  elif grep -q '^PKG_VERSION:=1[.]96[.]1$' "$rust" && grep -q '^define Host/Compile$' "$rust"; then
     rustup toolchain install 1.96.1 --profile minimal --target aarch64-unknown-linux-musl
     rustup default 1.96.1
     rustc -Vv > "$out/rust-version.txt"
@@ -82,6 +102,8 @@ RUST
     sed -i "s|@RUSTBIN@|$hostbin|g" "$rust"
     git -C feeds/packages diff -- lang/rust/Makefile > "$out/rust-host.patch"
   fi
+  ./scripts/feeds update -i rtl9617c
+  sed -i '/^[[:space:]]*export CCACHE_NOCOMPRESS[[:space:]]*:=/d' rules.mk
   ./scripts/feeds install -a
   sed "s/^CONFIG_TARGET_taurus/CONFIG_TARGET_$target/" "$root/ci/common.config" > .config
   if [[ $family == pt1570 ]]; then
@@ -93,8 +115,34 @@ RUST
   if [[ $(jq -r .config <<<"$PLAN") == personal ]]; then
     bash tyfza1/install.sh "$DEVICE" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
   fi
+  echo CONFIG_DEVEL=y >> .config
+  if [[ -f include/rust-package.mk && -f tools/rust/Makefile ]]; then
+    cat >> .config <<'RUST'
+CONFIG_RUST_TOOLCHAINOPTS=y
+# CONFIG_RUST_TOOLCHAIN_NONE is not set
+# CONFIG_RUST_TOOLCHAIN_BUILD is not set
+CONFIG_RUST_TOOLCHAIN_PREBUILT=y
+# CONFIG_RUST_TOOLCHAIN_HOST is not set
+CONFIG_USE_RUST_PREBUILT=y
+CONFIG_USE_RUST_TOOLCHAIN=y
+CONFIG_RUST_SCCACHE=y
+# CONFIG_KERNEL_RUST is not set
+# CONFIG_BUILD_BINDGEN is not set
+# CONFIG_USE_CBINDGEN is not set
+# CONFIG_USE_CORROSION is not set
+RUST
+  fi
   make defconfig
   cp .config "$out/full.config"
+  grep -qx 'CONFIG_CCACHE=y' .config
+  if [[ -f include/rust-package.mk && -f tools/rust/Makefile ]]; then
+    for opt in USE_RUST_PREBUILT USE_RUST_TOOLCHAIN RUST_SCCACHE; do
+      grep -qx "CONFIG_$opt=y" .config || { echo "::error::Missing $opt"; exit 1; }
+    done
+  fi
+  if grep -Eq '^CONFIG_USE_(LLVM|RUST)_BUILD=y$' .config; then
+    echo '::error::Unexpected source build of LLVM or Rust'; exit 1
+  fi
   grep -qx "$profile" .config
   if [[ $family == pt1570 ]]; then
     if grep -Eq '^CONFIG_PACKAGE_(luci-app-fttr|openwrt-fttr|kmod-tyfza1-cane-fpga)=y' .config; then
@@ -113,6 +161,10 @@ RUST
   cp feeds.conf "$out/feeds.lock"
   ./scripts/diffconfig.sh > "$out/seed.config"
   exit 0
+fi
+if [[ $MODE != pe && -f tools/rust/Makefile ]]; then
+  RTL9617C_CARGO=$(command -v cargo)
+  export RTL9617C_CARGO RTL9617C_USE_HOST_RUST=0
 fi
 if [[ $1 == download ]]; then
   for pass in 1 2 3; do make -j8 download && break; [[ $pass != 3 ]] || exit 1; done
@@ -139,23 +191,59 @@ if [[ $MODE == image ]]; then
   done
   cp "$folder"/*.manifest "$folder"/*.buildinfo "$out/"
   for f in "$folder"/profiles.json "$folder"/*.bom.cdx.json; do [[ ! -f $f ]] || cp "$f" "$out/"; done
+elif [[ $MODE == pe ]]; then
+  kernel=$(sed -n 's/^KERNEL_PATCHVER:=[[:space:]]*//p' "$platform/Makefile")
+  [[ -d $platform/files-$kernel/include ]]
+  radio=$pe/firmware
+  make -C "$radio" -j2 LINUX_DIR="$PWD/$platform/files-$kernel" all
 else
-  if [[ $MODE == pe ]]; then
-    kernel=$(sed -n 's/^KERNEL_PATCHVER:=[[:space:]]*//p' "$platform/Makefile")
-    [[ -d $platform/files-$kernel/include ]]
-    radio=feeds/rtl9617c/rtl9617c-wfo/firmware
-    make -C "$radio" LINUX_DIR="$PWD/$platform/files-$kernel" clean all
-  else
-    make -j"$jobs" tools/install
-    make -j"$jobs" toolchain/install
-    make -j"$jobs" target/compile
-    make -j"$jobs" package/feeds/rtl9617c/rtl9617c-wfo/compile V=s
-    mapfile -t dirs < <(find build_dir -type d -path '*/rtl9617c-wfo-*/firmware')
-    [[ ${#dirs[@]} == 1 ]]
-    radio=${dirs[0]}
-    find bin -name '*rtl9617c-wfo*.apk' -exec cp '{}' "$out/" \;
-    ls "$out"/*wfo*.apk
-  fi
+  make -j"$jobs" tools/install
+  make -j"$jobs" toolchain/install
+  make -j"$jobs" target/compile
+  shopt -s nullglob
+  copy_apk() {
+    local -a apks
+    # The core name is also a prefix of kmod-rtw89-8192xbe and other chip packages.
+    mapfile -t apks < <(find bin -regextype posix-extended -type f -regex ".*/$1-[0-9]+[.][^/]+[.]apk")
+    [[ ${#apks[@]} == 1 ]] || { echo "::error::Expected one $1 APK, found ${#apks[@]}"; exit 1; }
+    cp "${apks[0]}" "$out/"
+  }
+  case "$MODE" in
+    wifi|wfo)
+      make -j"$jobs" package/kernel/mac80211/compile
+      make -j"$jobs" package/feeds/rtl9617c/rtl9617c-wfo/compile
+      copy_apk kmod-rtl9617c-wfo
+      copy_apk rtl9617c-wfo-firmware
+      if [[ $MODE == wifi ]]; then
+        for pkg in kmod-cfg80211 kmod-mac80211 kmod-rtw89; do copy_apk "$pkg"; done
+        while read -r pkg; do copy_apk "$pkg"; done < <(sed -n 's/^CONFIG_PACKAGE_\(kmod-rtw89-[0-9a-z-]*\)=y$/\1/p' .config)
+      fi
+      mapfile -t dirs < <(find build_dir -type d -path '*/rtl9617c-wfo-*/firmware')
+      [[ ${#dirs[@]} == 1 ]]
+      radio=${dirs[0]}
+      ;;
+    fttr)
+      [[ $family == tyfza1 && package/feeds/rtl9617c/fttr -ef $fttr/fttr ]]
+      make -j"$jobs" package/feeds/rtl9617c/tyfza1-cane-fpga/compile
+      make -j"$jobs" package/feeds/rtl9617c/fttr/compile
+      copy_apk openwrt-fttr
+      copy_apk kmod-tyfza1-cane-fpga
+      bins=(build_dir/target-*/openwrt-fttr-*/ipkg-install/bin/fttrd)
+      [[ ${#bins[@]} == 1 ]]
+      for bin in fttrd fttrctl; do
+        exe=${bins[0]%/*}/$bin
+        readelf -h "$exe" | grep -q 'AArch64'
+        install -m755 "$exe" "$out/$bin"
+      done
+      ;;
+    *) exit 2 ;;
+  esac
+  kernels=(build_dir/target-*/linux-*/linux-*/.vermagic)
+  [[ ${#kernels[@]} == 1 && -s ${kernels[0]} ]]
+  cp "${kernels[0]}" "$out/kernel.vermagic"
+  echo 'Check kernel ABI and matching source lock before installing modules. Built-in drivers are not included.' >> "$GITHUB_STEP_SUMMARY"
+fi
+if [[ $MODE == pe || $MODE == wfo || $MODE == wifi ]]; then
   for side in rx tx; do
     file="pe-radio-$side.bin"
     [[ -s $radio/$file ]]
