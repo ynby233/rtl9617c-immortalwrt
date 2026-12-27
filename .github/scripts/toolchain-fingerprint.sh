@@ -83,15 +83,32 @@ fi
 #
 #    刻意不含：机型（TARGET_DEVICE）、包列表、主机名、时区
 #    理由：这些换掉不影响工具链，换机型应该继续复用同一份缓存。
-#    —— 实测 an7581 / an7583 两个官方 config defconfig 后的
-#       GCC/BINUTILS/LIBC/SUFFIX 完全一致。
+#    包含影响 tools/ 产物的开关（ccache / rust 工具链模式 / sccache），
+#    防止不同模式混用同一份 staging_dir/host。
 # ---------------------------------------------------------------
-FPRINT="${GCCV}-${BINV}-${LIBC}-${BUILDER}-${TREE_HASH}"
+has_cfg_y() {
+	grep -q "^CONFIG_${1}=y$" .config
+}
+
+CC_TAG=$(has_cfg_y CCACHE && echo "cc1" || echo "cc0")
+if has_cfg_y USE_RUST_PREBUILT; then
+	RS_TAG="rp"
+elif has_cfg_y USE_RUST_BUILD; then
+	RS_TAG="rb"
+elif has_cfg_y USE_RUST_HOST; then
+	RS_TAG="rh"
+else
+	RS_TAG="rn"
+fi
+SC_TAG=$(has_cfg_y RUST_SCCACHE && echo "sc1" || echo "sc0")
+TOOL_FLAGS="${CC_TAG}-${RS_TAG}-${SC_TAG}"
+
+FPRINT="${GCCV}-${BINV}-${LIBC}-${BUILDER}-${TOOL_FLAGS}-${TREE_HASH}"
 
 ARCH=$(get_cfg ARCH)
 CPU=$(get_cfg CPU_TYPE)
 
-echo "gcc=${GCCV} binutils=${BINV} libc=${LIBC} build_version=${BUILDER}"
+echo "gcc=${GCCV} binutils=${BINV} libc=${LIBC} build_version=${BUILDER} tools=${TOOL_FLAGS}"
 echo "toolchain 目录哈希=${TREE_HASH}"
 echo "工具链目录名=toolchain-${ARCH}_${CPU}_gcc-${GCCV}_${LIBC}"
 echo "指纹=${FPRINT}"

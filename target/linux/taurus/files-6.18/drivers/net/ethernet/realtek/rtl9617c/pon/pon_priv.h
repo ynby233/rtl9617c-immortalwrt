@@ -211,6 +211,7 @@ void rtl_pon_clear_keys(struct rtl9617c_pon *pon);
 #define RTL_XGTC_4D98	0x4d98
 #define RTL_XGTC_4E00	0x4e00
 #define RTL_XGTC_4E04	0x4e04
+#define RTL_XGTC_4FE0	0x4fe0
 #define RTL_GPON_6030	0x6030
 #define RTL_GPON_6088	0x6088
 #define RTL_GPON_608C	0x608c

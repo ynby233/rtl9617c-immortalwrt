@@ -1,0 +1,1258 @@
+From: RTL9617C Phase 4A <noreply@openwrt.org>
+Subject: [PATCH] wifi: rtw89: add AP 2x2 VHT/HE SU-Beamformer with FW sounding and TX duty thermal guard
+
+Add two AP-mode features for RTL8852C and RTL8192XB when running AP firmware:
+
+1. 2x2 VHT/HE SU-Beamformer + AP FW periodic sounding (gated by module param
+   ap_su_bfer, default true):
+   - Advertises 2x2 VHT SU-Beamformer (5 GHz) and 2x2 HE SU-Beamformer (2.4/5 GHz)
+     capabilities so hostapd enables SU-Beamformer automatically.
+   - Programs OEM-verified BFER RF LUT entries (8852C), MAC R_AX_BFMER_CTRL_0
+     (0xCD78 = 0x0f0d1004), R_AX_CSI_BUFFER_INDEX (0xCD2C + 4*idx), and
+     R_AX_RXD_ZLD_EN (0xCE30 BIT(0)).
+   - Sends OEM-verified 392-byte H2C_CAT_MAC/H2C_CL_MAC_SOUND(0x0b)/
+     H2C_FUNC_MAC_SET_SND_PARA(0x0d) periodic F2P sounding commands for up to
+     4 concurrent SU BFEE STAs, with clean tear-down on STA disassoc, radio
+     stop, and SER L2 recovery.
+   - Exposes live SU-BFER state and HW R_AX_SND_STS_BASE (0xCD00) status in
+     debugfs (rtw89/su_bfer).
+
+2. AP-mode FW TX duty-cycle thermal guard (txduty=1, path=0, power=0):
+   - Monitors per-path thermal readings every 2s in rtw89_track_work() using
+     OEM-calibrated thresholds (RTL8852C: hi=52/~95.5C lo=49/~88.0C;
+     RTL8192XB: hi=51/~106.9C lo=48/~99.3C) with 3-unit hysteresis so normal
+     65-80C operation stays at 100% duty.
+   - Steps FW TX duty 100% -> 80% -> 60% -> 40% -> 30% via H2C_FUNC_TX_DUTY
+     without reducing TX power or RF chains, logs transitions via rtw89_info(),
+     and exposes thermal + active TX duty % in debugfs (rtw89/thermal and
+     rtw89/phy_info).
+
+---
+--- a/drivers/net/wireless/realtek/rtw89/core.c
++++ b/drivers/net/wireless/realtek/rtw89/core.c
+@@ -1,7 +1,9 @@
+ // SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+ /* Copyright(c) 2019-2020  Realtek Corporation
+  */
++#include <linux/debugfs.h>
+ #include <linux/ip.h>
++#include <linux/seq_file.h>
+ #include <linux/sort.h>
+ #include <linux/udp.h>
+ 
+@@ -26,6 +28,10 @@
+ module_param_named(disable_ps_mode, rtw89_disable_ps_mode, bool, 0644);
+ MODULE_PARM_DESC(disable_ps_mode, "Set Y to disable low power mode");
+ 
++bool rtw89_ap_su_bfer = true;
++module_param_named(ap_su_bfer, rtw89_ap_su_bfer, bool, 0644);
++MODULE_PARM_DESC(ap_su_bfer, "Set Y to enable 2x2 VHT/HE SU-Beamformer and AP FW sounding");
++
+ #define RTW89_DEF_CHAN(_freq, _hw_val, _flags, _band)	\
+ 	{ .center_freq = _freq, .hw_value = _hw_val, .flags = _flags, .band = _band, }
+ #define RTW89_DEF_CHAN_2G(_freq, _hw_val)	\
+@@ -6470,6 +6476,9 @@
+ 			rtw89_mac_set_tx_retry_limit(rtwdev, rtwsta_link, false,
+ 						     rtwsta_link->tx_retry);
+ 	} else if (vif->type == NL80211_IFTYPE_AP || sta->tdls) {
++		if (vif->type == NL80211_IFTYPE_AP)
++			rtw89_mac_bf_bfer_disassoc(rtwdev, rtwvif_link, rtwsta_link);
++
+ 		ret = rtw89_fw_h2c_role_maintain(rtwdev, rtwvif_link, rtwsta_link,
+ 						 RTW89_ROLE_REMOVE);
+ 		if (ret) {
+@@ -6604,6 +6613,9 @@
+ 	vht_cap->cap |= IEEE80211_VHT_CAP_MU_BEAMFORMEE_CAPABLE |
+ 			IEEE80211_VHT_CAP_SU_BEAMFORMEE_CAPABLE;
+ 	vht_cap->cap |= sts_cap << IEEE80211_VHT_CAP_BEAMFORMEE_STS_SHIFT;
++	if (rtw89_ap_su_bfer_supported(rtwdev))
++		vht_cap->cap |= IEEE80211_VHT_CAP_SU_BEAMFORMER_CAPABLE |
++				(1 << IEEE80211_VHT_CAP_SOUNDING_DIMENSIONS_SHIFT);
+ 	if (chip->support_bandwidths & BIT(NL80211_CHAN_WIDTH_160))
+ 		vht_cap->cap |= IEEE80211_VHT_CAP_SUPP_CHAN_WIDTH_160MHZ |
+ 				IEEE80211_VHT_CAP_SHORT_GI_160;
+@@ -6686,6 +6698,14 @@
+ 	phy_cap_info[5] = no_ng16 ? 0 :
+ 			  IEEE80211_HE_PHY_CAP5_NG16_SU_FEEDBACK |
+ 			  IEEE80211_HE_PHY_CAP5_NG16_MU_FEEDBACK;
++	if (iftype == NL80211_IFTYPE_AP && rtw89_ap_su_bfer_supported(rtwdev)) {
++		phy_cap_info[3] |= IEEE80211_HE_PHY_CAP3_SU_BEAMFORMER;
++		phy_cap_info[5] |=
++			IEEE80211_HE_PHY_CAP5_BEAMFORMEE_NUM_SND_DIM_UNDER_80MHZ_2;
++		if (chip->support_bandwidths & BIT(NL80211_CHAN_WIDTH_160))
++			phy_cap_info[5] |=
++				IEEE80211_HE_PHY_CAP5_BEAMFORMEE_NUM_SND_DIM_ABOVE_80MHZ_2;
++	}
+ 	phy_cap_info[6] = IEEE80211_HE_PHY_CAP6_CODEBOOK_SIZE_42_SU |
+ 			  IEEE80211_HE_PHY_CAP6_CODEBOOK_SIZE_75_MU |
+ 			  IEEE80211_HE_PHY_CAP6_TRIG_SU_BEAMFORMING_FB |
+@@ -7165,6 +7185,8 @@
+ 	rtw89_phy_init_bb_reg(rtwdev);
+ 	rtw89_chip_bb_postinit(rtwdev);
+ 	rtw89_phy_init_rf_reg(rtwdev, false);
++	if (rtw89_ap_su_bfer_supported(rtwdev))
++		rtw89_mac_bf_bfer_rf_init(rtwdev);
+ 
+ 	rtw89_btc_ntfy_init(rtwdev, BTC_MODE_NORMAL);
+ 
+@@ -7212,6 +7234,8 @@
+ 	if (!test_bit(RTW89_FLAG_RUNNING, rtwdev->flags))
+ 		return;
+ 
++	rtw89_mac_bf_bfer_stop(rtwdev);
++	rtw89_phy_thermal_protect_reset(rtwdev);
+ 	rtw89_tas_fw_timer_enable(rtwdev, false);
+ 	rtw89_btc_ntfy_radio_state(rtwdev, BTC_RFCTRL_WL_OFF);
+ 	rtw89_ap_led_off(rtwdev);
+@@ -8257,6 +8281,70 @@
+ static inline void rtw89_ap_led_unregister(struct rtw89_dev *rtwdev) {}
+ #endif
+ 
++#if defined(CONFIG_DEBUG_FS) && !defined(CPTCFG_RTW89_DEBUGFS)
++static int rtw89_ap_su_bfer_show(struct seq_file *m, void *v)
++{
++	struct rtw89_dev *rtwdev = m->private;
++	char *buf;
++	ssize_t len;
++
++	buf = kmalloc(2048, GFP_KERNEL);
++	if (!buf)
++		return -ENOMEM;
++
++	wiphy_lock(rtwdev->hw->wiphy);
++	len = rtw89_mac_bf_su_bfer_dump(rtwdev, buf, 2048);
++	wiphy_unlock(rtwdev->hw->wiphy);
++
++	seq_write(m, buf, len);
++	kfree(buf);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(rtw89_ap_su_bfer);
++
++static int rtw89_ap_thermal_show(struct seq_file *m, void *v)
++{
++	struct rtw89_dev *rtwdev = m->private;
++	char *buf;
++	ssize_t len;
++
++	buf = kmalloc(1024, GFP_KERNEL);
++	if (!buf)
++		return -ENOMEM;
++
++	wiphy_lock(rtwdev->hw->wiphy);
++	len = rtw89_phy_thermal_dump(rtwdev, buf, 1024);
++	wiphy_unlock(rtwdev->hw->wiphy);
++
++	seq_write(m, buf, len);
++	kfree(buf);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(rtw89_ap_thermal);
++
++static void rtw89_ap_debugfs_init(struct rtw89_dev *rtwdev)
++{
++	struct dentry *dir;
++
++	dir = debugfs_create_dir("rtw89", rtwdev->hw->wiphy->debugfsdir);
++	if (IS_ERR_OR_NULL(dir))
++		return;
++
++	rtwdev->ap_debugfs_dir = dir;
++	debugfs_create_file("su_bfer", 0444, dir, rtwdev, &rtw89_ap_su_bfer_fops);
++	debugfs_create_file("thermal", 0444, dir, rtwdev, &rtw89_ap_thermal_fops);
++}
++
++static void rtw89_ap_debugfs_exit(struct rtw89_dev *rtwdev)
++{
++	debugfs_remove_recursive(rtwdev->ap_debugfs_dir);
++	rtwdev->ap_debugfs_dir = NULL;
++}
++#else
++static inline void rtw89_ap_debugfs_init(struct rtw89_dev *rtwdev) {}
++static inline void rtw89_ap_debugfs_exit(struct rtw89_dev *rtwdev) {}
++#endif
++
+ int rtw89_core_register(struct rtw89_dev *rtwdev)
+ {
+ 	int ret;
+@@ -8269,6 +8357,7 @@
+ 
+ 	rtw89_phy_dm_init_data(rtwdev);
+ 	rtw89_debugfs_init(rtwdev);
++	rtw89_ap_debugfs_init(rtwdev);
+ 	rtw89_wfo_debugfs_init(rtwdev, rtwdev->hw->wiphy->debugfsdir);
+ 	rtw89_ap_led_register(rtwdev);
+ 
+@@ -8279,6 +8368,7 @@
+ void rtw89_core_unregister(struct rtw89_dev *rtwdev)
+ {
+ 	rtw89_ap_led_unregister(rtwdev);
++	rtw89_ap_debugfs_exit(rtwdev);
+ 	rtw89_core_unregister_hw(rtwdev);
+ 
+ 	rtw89_debugfs_deinit(rtwdev);
+--- a/drivers/net/wireless/realtek/rtw89/core.h
++++ b/drivers/net/wireless/realtek/rtw89/core.h
+@@ -6487,6 +6487,32 @@
+ 
+ struct rtw89_factory_cal;
+ 
++#define RTW89_AP_SU_BFER_MAX_SLOTS 4
++#define RTW89_AP_SU_BFER_PERIOD_MS 40
++
++struct rtw89_su_bfer_slot {
++	bool active;
++	bool is_he;
++	bool ng16;
++	bool sounding_running;
++	u8 mac_id;
++	u8 mac_idx;
++	u8 bw;
++	u8 nc;
++	u8 txbf_idx;
++	u8 f2p_idx;
++	u16 aid;
++	u16 csi_buf_idx;
++	u8 addr[ETH_ALEN];
++};
++
++struct rtw89_su_bfer_info {
++	bool hw_inited;
++	u8 active_cnt;
++	u8 dialog_token;
++	struct rtw89_su_bfer_slot slots[RTW89_AP_SU_BFER_MAX_SLOTS];
++};
++
+ struct rtw89_dev {
+ 	struct ieee80211_hw *hw;
+ 	struct device *dev;
+@@ -6646,6 +6672,11 @@
+ 
+ 	struct rtw89_wfo *wfo;
+ 
++	struct rtw89_su_bfer_info su_bfer;
++#if defined(CONFIG_DEBUG_FS) && !defined(CPTCFG_RTW89_DEBUGFS)
++	struct dentry *ap_debugfs_dir;
++#endif
++
+ 	/* HCI related data, keep last */
+ 	u8 priv[] __aligned(sizeof(void *));
+ };
+@@ -8140,6 +8171,22 @@
+ 	return rtwdev->variant && rtwdev->variant->ap_fw;
+ }
+ 
++extern bool rtw89_ap_su_bfer;
++
++static inline bool rtw89_ap_su_bfer_supported(struct rtw89_dev *rtwdev)
++{
++	return rtw89_ap_su_bfer &&
++	       rtw89_is_ap_fw(rtwdev) &&
++	       rtwdev->hal.tx_nss >= 2 &&
++	       rtw89_is_rtl8852c_mac(rtwdev);
++}
++
++static inline bool rtw89_ap_thermal_guard_supported(struct rtw89_dev *rtwdev)
++{
++	return rtw89_is_ap_fw(rtwdev) &&
++	       rtw89_is_rtl8852c_mac(rtwdev);
++}
++
+ static inline bool rtw89_ap_fw_use_byr_txpwr(struct rtw89_dev *rtwdev)
+ {
+ 	return rtw89_is_ap_fw(rtwdev) &&
+--- a/drivers/net/wireless/realtek/rtw89/debug.c
++++ b/drivers/net/wireless/realtek/rtw89/debug.c
+@@ -94,6 +94,8 @@
+ 	struct rtw89_debugfs_priv diag_mac;
+ 	struct rtw89_debugfs_priv diag_bb;
+ 	struct rtw89_debugfs_priv monitor_opts;
++	struct rtw89_debugfs_priv su_bfer;
++	struct rtw89_debugfs_priv thermal;
+ };
+ 
+ struct rtw89_debugfs_iter_data {
+@@ -4185,8 +4187,8 @@
+ 		       stats->tx_throughput, stats->tx_throughput_raw,
+ 		       stats->tx_tfc_lv);
+ 	if (hal->thermal_prot_lv)
+-		p += scnprintf(p, end - p, ", duty: %d%%",
+-			       100 - hal->thermal_prot_lv * RTW89_THERMAL_PROT_STEP);
++		p += scnprintf(p, end - p, ", duty: %u%%",
++			       rtw89_phy_thermal_duty_pct(rtwdev));
+ 	p += scnprintf(p, end - p, "), RX: %u [%u] Mbps (lv: %d)\n",
+ 		       stats->rx_throughput, stats->rx_throughput_raw,
+ 		       stats->rx_tfc_lv);
+@@ -5477,6 +5479,22 @@
+ #define RSIZE_128K .rsize = 0x20000
+ #define RSIZE_1M .rsize = 0x100000
+ #define RLOCK .rlock = 1
++static ssize_t
++rtw89_debug_priv_su_bfer_get(struct rtw89_dev *rtwdev,
++			     struct rtw89_debugfs_priv *debugfs_priv,
++			     char *buf, size_t bufsz)
++{
++	return rtw89_mac_bf_su_bfer_dump(rtwdev, buf, bufsz);
++}
++
++static ssize_t
++rtw89_debug_priv_thermal_get(struct rtw89_dev *rtwdev,
++			     struct rtw89_debugfs_priv *debugfs_priv,
++			     char *buf, size_t bufsz)
++{
++	return rtw89_phy_thermal_dump(rtwdev, buf, bufsz);
++}
++
+ #define WLOCK .wlock = 1
+ #define RWLOCK RLOCK, WLOCK
+ 
+@@ -5507,6 +5525,8 @@
+ 	.diag_mac = rtw89_debug_priv_get(diag_mac, RSIZE_16K, RLOCK),
+ 	.diag_bb = rtw89_debug_priv_get(diag_bb, RSIZE_8K, RLOCK),
+ 	.monitor_opts = rtw89_debug_priv_set_and_get(monitor_opts, RWLOCK),
++	.su_bfer = rtw89_debug_priv_get(su_bfer, RLOCK),
++	.thermal = rtw89_debug_priv_get(thermal, RLOCK),
+ };
+ 
+ #define rtw89_debugfs_add(name, mode, fopname, parent)				\
+@@ -5564,6 +5584,8 @@
+ 	rtw89_debugfs_add_r(diag_mac);
+ 	rtw89_debugfs_add_r(diag_bb);
+ 	rtw89_debugfs_add_rw(monitor_opts);
++	rtw89_debugfs_add_r(su_bfer);
++	rtw89_debugfs_add_r(thermal);
+ }
+ 
+ void rtw89_debugfs_init(struct rtw89_dev *rtwdev)
+--- a/drivers/net/wireless/realtek/rtw89/fw.c
++++ b/drivers/net/wireless/realtek/rtw89/fw.c
+@@ -5362,7 +5362,7 @@
+ 	return ret;
+ }
+ 
+-int rtw89_fw_h2c_tx_duty(struct rtw89_dev *rtwdev, u8 lv)
++int rtw89_fw_h2c_tx_duty_pct(struct rtw89_dev *rtwdev, u8 duty_pct)
+ {
+ 	struct rtw89_h2c_tx_duty *h2c;
+ 	u32 len = sizeof(*h2c);
+@@ -5379,12 +5379,10 @@
+ 	skb_put(skb, len);
+ 	h2c = (struct rtw89_h2c_tx_duty *)skb->data;
+ 
+-	static_assert(RTW89_THERMAL_PROT_LV_MAX * RTW89_THERMAL_PROT_STEP < 100);
+-
+-	if (lv == 0 || lv > RTW89_THERMAL_PROT_LV_MAX) {
++	if (duty_pct == 0 || duty_pct >= 100) {
+ 		h2c->w1 = le32_encode_bits(1, RTW89_H2C_TX_DUTY_W1_STOP);
+ 	} else {
+-		active = 100 - lv * RTW89_THERMAL_PROT_STEP;
++		active = duty_pct;
+ 		pause = 100 - active;
+ 
+ 		h2c->w0 = le32_encode_bits(pause, RTW89_H2C_TX_DUTY_W0_PAUSE_INTVL_MASK) |
+@@ -5408,6 +5406,56 @@
+ 	return ret;
+ }
+ 
++int rtw89_fw_h2c_tx_duty(struct rtw89_dev *rtwdev, u8 lv)
++{
++	u8 duty_pct;
++
++	static_assert(RTW89_THERMAL_PROT_LV_MAX * RTW89_THERMAL_PROT_STEP < 100);
++
++	if (lv == 0 || lv > RTW89_THERMAL_PROT_LV_MAX)
++		duty_pct = 100;
++	else
++		duty_pct = 100 - lv * RTW89_THERMAL_PROT_STEP;
++
++	return rtw89_fw_h2c_tx_duty_pct(rtwdev, duty_pct);
++}
++
++int rtw89_fw_h2c_set_snd_para(struct rtw89_dev *rtwdev,
++			      const struct rtw89_h2c_snd_para *para)
++{
++	u32 len = sizeof(*para);
++	struct sk_buff *skb;
++	int ret;
++
++	static_assert(sizeof(*para) == 392);
++	static_assert(offsetof(struct rtw89_h2c_snd_para, ndpa_fc) == 20);
++	static_assert(offsetof(struct rtw89_h2c_snd_para, vht_sta_info) == 48);
++	static_assert(offsetof(struct rtw89_h2c_snd_para, he_sta_info) == 56);
++	static_assert(offsetof(struct rtw89_h2c_snd_para, wd) == 316);
++	static_assert(offsetof(struct rtw89_h2c_snd_para, f2p_type) == 384);
++
++	skb = rtw89_fw_h2c_alloc_skb_with_hdr(rtwdev, len);
++	if (!skb) {
++		rtw89_err(rtwdev, "failed to alloc skb for h2c snd para\n");
++		return -ENOMEM;
++	}
++
++	skb_put_data(skb, para, len);
++
++	rtw89_h2c_pkt_set_hdr(rtwdev, skb, FWCMD_TYPE_H2C,
++			      H2C_CAT_MAC, H2C_CL_MAC_SOUND,
++			      H2C_FUNC_MAC_SET_SND_PARA, 0, 0, len);
++
++	ret = rtw89_h2c_tx(rtwdev, skb, false);
++	if (ret) {
++		rtw89_err(rtwdev, "failed to send h2c snd para: %d\n", ret);
++		dev_kfree_skb_any(skb);
++		return ret;
++	}
++
++	return 0;
++}
++
+ int rtw89_fw_h2c_set_bcn_fltr_cfg(struct rtw89_dev *rtwdev,
+ 				  struct rtw89_vif_link *rtwvif_link,
+ 				  bool connect)
+--- a/drivers/net/wireless/realtek/rtw89/fw.h
++++ b/drivers/net/wireless/realtek/rtw89/fw.h
+@@ -4263,6 +4263,69 @@
+ #define RTW89_H2C_TX_DUTY_W0_TX_INTVL_MASK GENMASK(31, 16)
+ #define RTW89_H2C_TX_DUTY_W1_STOP BIT(0)
+ 
++#define RTW89_H2C_SND_FREXGTYPE_VHT_SU		0x1f
++#define RTW89_H2C_SND_FREXGTYPE_HE_SU_NONTB	0x23
++#define RTW89_H2C_SND_F2P_TYPE_ADD		1
++#define RTW89_H2C_SND_F2P_TYPE_DEL		2
++
++#define RTW89_H2C_SND_NDPA_FC			0x0054
++#define RTW89_H2C_SND_HDR_FREXGTYPE_MASK	GENMASK(5, 0)
++#define RTW89_H2C_SND_HDR_MODE_MASK		GENMASK(7, 6)
++#define RTW89_H2C_SND_DIALOG_IS_HE		BIT(0)
++#define RTW89_H2C_SND_DIALOG_TOKEN_MASK		GENMASK(6, 1)
++
++#define RTW89_H2C_SND_VHT_STA_AID_MASK		GENMASK(11, 0)
++#define RTW89_H2C_SND_VHT_STA_FB_TYPE		BIT(12)
++#define RTW89_H2C_SND_VHT_STA_NC_MASK		GENMASK(15, 13)
++
++#define RTW89_H2C_SND_HE_STA_AID_MASK		GENMASK(10, 0)
++#define RTW89_H2C_SND_HE_STA_RU_END_MASK	GENMASK(24, 18)
++#define RTW89_H2C_SND_HE_STA_FB_NG_MASK		GENMASK(26, 25)
++#define RTW89_H2C_SND_HE_STA_DISAMB		BIT(27)
++#define RTW89_H2C_SND_HE_STA_CB			BIT(28)
++#define RTW89_H2C_SND_HE_STA_NC_MASK		GENMASK(31, 29)
++
++#define RTW89_H2C_SND_WD_D0_PKTSIZE_MASK	GENMASK(15, 0)
++#define RTW89_H2C_SND_WD_D0_NDPA_DUR_MASK	GENMASK(31, 16)
++#define RTW89_H2C_SND_WD_D1_DATARATE_MASK	GENMASK(8, 0)
++#define RTW89_H2C_SND_WD_D1_MACID_MASK		GENMASK(15, 9)
++#define RTW89_H2C_SND_WD_D1_DATA_BW_MASK	GENMASK(18, 17)
++#define RTW89_H2C_SND_WD_D1_GI_LTF_MASK		GENMASK(21, 19)
++
++#define RTW89_H2C_SND_WD_D2_VHT_NDPA		0x1083c000U
++#define RTW89_H2C_SND_WD_D2_HE_NDPA		0x1883c000U
++#define RTW89_H2C_SND_WD_D2_VHT_NDP		0x1203c000U
++#define RTW89_H2C_SND_WD_D2_HE_NDP		0x1a03c000U
++
++#define RTW89_H2C_SND_F2P_CTRL_BMAP_MASK	GENMASK(29, 8)
++#define RTW89_H2C_SND_F2P_CTRL_SND_EN		BIT(31)
++
++struct rtw89_h2c_snd_wd {
++	__le32 d0;
++	__le32 d1;
++	__le32 d2;
++} __packed;
++
++struct rtw89_h2c_snd_para {
++	__le32 hdr;
++	u8 macid[16];
++	__le16 ndpa_fc;
++	__le16 ndpa_dur;
++	u8 ndpa_ra[ETH_ALEN];
++	u8 ndpa_ta[ETH_ALEN];
++	__le32 ndpa_dialog;
++	u8 rsvd_ndpa[8];
++	__le16 vht_sta_info[4];
++	__le32 he_sta_info[16];
++	u8 bfrp[196];
++	struct rtw89_h2c_snd_wd wd[5];
++	u8 he_f2p_info[8];
++	u8 f2p_type;
++	u8 f2p_idx;
++	__le16 f2p_period;
++	__le32 f2p_ctrl;
++} __packed;
++
+ struct rtw89_h2c_bcnfltr {
+ 	__le32 w0;
+ } __packed;
+@@ -4734,6 +4797,10 @@
+ #define H2C_CL_MAC_SEC_CAM		0xa
+ #define H2C_FUNC_MAC_SEC_UPD		0x1
+ 
++/* CLASS 11 - Sounding */
++#define H2C_CL_MAC_SOUND		0xb
++#define H2C_FUNC_MAC_SET_SND_PARA	0xd
++
+ /* CLASS 12 - BA CAM */
+ #define H2C_CL_BA_CAM			0xc
+ #define H2C_FUNC_MAC_BA_CAM		0x0
+@@ -5382,7 +5449,10 @@
+ int rtw89_fw_h2c_set_edca(struct rtw89_dev *rtwdev, struct rtw89_vif_link *rtwvif_link,
+ 			  u8 ac, u32 val);
+ int rtw89_fw_h2c_set_ofld_cfg(struct rtw89_dev *rtwdev);
++int rtw89_fw_h2c_tx_duty_pct(struct rtw89_dev *rtwdev, u8 duty_pct);
+ int rtw89_fw_h2c_tx_duty(struct rtw89_dev *rtwdev, u8 lv);
++int rtw89_fw_h2c_set_snd_para(struct rtw89_dev *rtwdev,
++			      const struct rtw89_h2c_snd_para *para);
+ int rtw89_fw_h2c_set_bcn_fltr_cfg(struct rtw89_dev *rtwdev,
+ 				  struct rtw89_vif_link *rtwvif_link,
+ 				  bool connect);
+--- a/drivers/net/wireless/realtek/rtw89/mac.c
++++ b/drivers/net/wireless/realtek/rtw89/mac.c
+@@ -6938,13 +6938,522 @@
+ 	return 0;
+ }
+ 
++static u8 rtw89_mac_bf_he_ru_end_idx(u8 bw)
++{
++	switch (bw) {
++	case RTW89_CHANNEL_WIDTH_20:
++		return 8;
++	case RTW89_CHANNEL_WIDTH_40:
++		return 17;
++	case RTW89_CHANNEL_WIDTH_80:
++		return 36;
++	case RTW89_CHANNEL_WIDTH_160:
++		return 73;
++	default:
++		return 8;
++	}
++}
++
++static u16 rtw89_mac_bf_csi_buf_idx(u8 slot_idx, u8 bw)
++{
++	u16 sub_idx;
++
++	switch (bw) {
++	case RTW89_CHANNEL_WIDTH_20:
++		sub_idx = 0x10;
++		break;
++	case RTW89_CHANNEL_WIDTH_40:
++		sub_idx = 0x28;
++		break;
++	case RTW89_CHANNEL_WIDTH_80:
++	case RTW89_CHANNEL_WIDTH_160:
++	default:
++		sub_idx = 0x0;
++		break;
++	}
++
++	return ((u16)slot_idx << 6) | sub_idx;
++}
++
++void rtw89_mac_bf_bfer_rf_init(struct rtw89_dev *rtwdev)
++{
++	static const struct {
++		u32 idx;
++		u32 r3e;
++		u32 r3f_a;
++		u32 r3f_b;
++	} bf_rf_8852c[] = {
++		{ 0x1, 0x630, 0x0020c, 0x00208 },
++		{ 0x2, 0x7ff, 0x80214, 0x80214 },
++		{ 0x3, 0x630, 0x0d79c, 0x0d79c },
++		{ 0xa, 0x630, 0x0d743, 0x0d743 },
++		{ 0xb, 0x630, 0x0d723, 0x0d723 },
++	};
++	int i;
++
++	if (rtwdev->chip->chip_id != RTL8852C)
++		return;
++
++	rtw89_write_rf(rtwdev, RF_PATH_A, RR_LUTWE, BIT(19), 0x1);
++	for (i = 0; i < ARRAY_SIZE(bf_rf_8852c); i++) {
++		rtw89_write_rf(rtwdev, RF_PATH_A, RR_LUTWA, 0xf, bf_rf_8852c[i].idx);
++		rtw89_write_rf(rtwdev, RF_PATH_A, RR_LUTWD1, RFREG_MASK, bf_rf_8852c[i].r3e);
++		rtw89_write_rf(rtwdev, RF_PATH_A, RR_LUTWD0, RFREG_MASK, bf_rf_8852c[i].r3f_a);
++	}
++	rtw89_write_rf(rtwdev, RF_PATH_A, RR_LUTWE, BIT(19), 0x0);
++
++	rtw89_write_rf(rtwdev, RF_PATH_B, RR_LUTWE, BIT(19), 0x1);
++	for (i = 0; i < ARRAY_SIZE(bf_rf_8852c); i++) {
++		rtw89_write_rf(rtwdev, RF_PATH_B, RR_LUTWA, 0xf, bf_rf_8852c[i].idx);
++		rtw89_write_rf(rtwdev, RF_PATH_B, RR_LUTWD1, RFREG_MASK, bf_rf_8852c[i].r3e);
++		rtw89_write_rf(rtwdev, RF_PATH_B, RR_LUTWD0, RFREG_MASK, bf_rf_8852c[i].r3f_b);
++	}
++	rtw89_write_rf(rtwdev, RF_PATH_B, RR_LUTWE, BIT(19), 0x0);
++}
++
++static int rtw89_mac_bf_bfer_hw_init_ax(struct rtw89_dev *rtwdev, u8 mac_idx)
++{
++	u32 reg;
++	int ret;
++
++	ret = rtw89_mac_check_mac_en(rtwdev, mac_idx, RTW89_CMAC_SEL);
++	if (ret)
++		return ret;
++
++	reg = rtw89_mac_reg_by_idx(rtwdev, R_AX_BFMER_CTRL_0, mac_idx);
++	rtw89_write32(rtwdev, reg,
++		      u32_encode_bits(0x0f, B_AX_BFMER_HE_CSI_OFFSET_MASK) |
++		      u32_encode_bits(0x0d, B_AX_BFMER_VHT_CSI_OFFSET_MASK) |
++		      u32_encode_bits(0x10, B_AX_BFMER_HT_CSI_OFFSET_MASK) |
++		      B_AX_BFMER_NDP_BFEN);
++
++	if (!rtwdev->su_bfer.hw_inited) {
++		rtwdev->su_bfer.hw_inited = true;
++		rtw89_info(rtwdev, "AP 2x2 SU-Beamformer initialized (band %u)\n",
++			   mac_idx);
++	}
++
++	return 0;
++}
++
++static int rtw89_mac_bf_set_csi_buf_idx_ax(struct rtw89_dev *rtwdev, u8 mac_idx,
++					   u8 mac_id, u8 txbf_idx, u16 buf_idx)
++{
++	u32 reg, val;
++	int ret;
++
++	if (txbf_idx > 15)
++		return -EINVAL;
++
++	ret = rtw89_mac_check_mac_en(rtwdev, mac_idx, RTW89_CMAC_SEL);
++	if (ret)
++		return ret;
++
++	reg = rtw89_mac_reg_by_idx(rtwdev, R_AX_CSI_BUFFER_INDEX, mac_idx) +
++	      4 * txbf_idx;
++	val = u32_encode_bits(buf_idx, B_AX_CSI_BUF_IDX_MASK) |
++	      u32_encode_bits(mac_id, B_AX_CSI_MACID_MASK);
++	rtw89_write32(rtwdev, reg, val);
++
++	return 0;
++}
++
++static int rtw89_mac_bf_set_rxd_zld_en_ax(struct rtw89_dev *rtwdev, u8 mac_idx,
++					  bool en)
++{
++	u32 reg;
++	int ret;
++
++	ret = rtw89_mac_check_mac_en(rtwdev, mac_idx, RTW89_CMAC_SEL);
++	if (ret)
++		return ret;
++
++	reg = rtw89_mac_reg_by_idx(rtwdev, R_AX_RXD_ZLD_EN, mac_idx);
++	if (en)
++		rtw89_write32_set(rtwdev, reg, B_AX_RXD_ZLD_EN);
++	else
++		rtw89_write32_clr(rtwdev, reg, B_AX_RXD_ZLD_EN);
++
++	return 0;
++}
++
++static int rtw89_mac_bf_send_su_snd(struct rtw89_dev *rtwdev,
++				    const struct rtw89_su_bfer_slot *slot,
++				    const u8 *ta, u8 dialog_token, bool start)
++{
++	struct rtw89_h2c_snd_para *para;
++	u32 ndpa_d0, ndpa_d1, ndpa_d2;
++	u32 ndp_d1, ndp_d2;
++	int ret;
++
++	para = kzalloc(sizeof(*para), GFP_KERNEL);
++	if (!para)
++		return -ENOMEM;
++
++	if (!start) {
++		para->hdr = le32_encode_bits(RTW89_H2C_SND_FREXGTYPE_VHT_SU,
++					     RTW89_H2C_SND_HDR_FREXGTYPE_MASK);
++		para->wd[0].d0 = le32_encode_bits(19, RTW89_H2C_SND_WD_D0_PKTSIZE_MASK);
++		para->wd[0].d2 = cpu_to_le32(RTW89_H2C_SND_WD_D2_VHT_NDPA);
++		para->wd[1].d2 = cpu_to_le32(RTW89_H2C_SND_WD_D2_VHT_NDP);
++		para->f2p_type = RTW89_H2C_SND_F2P_TYPE_DEL;
++		para->f2p_idx = slot->f2p_idx;
++		ret = rtw89_fw_h2c_set_snd_para(rtwdev, para);
++		kfree(para);
++		return ret;
++	}
++
++	para->hdr = le32_encode_bits(slot->is_he ?
++				     RTW89_H2C_SND_FREXGTYPE_HE_SU_NONTB :
++				     RTW89_H2C_SND_FREXGTYPE_VHT_SU,
++				     RTW89_H2C_SND_HDR_FREXGTYPE_MASK);
++	memset(para->macid, 0xff, sizeof(para->macid));
++	para->macid[0] = slot->mac_id;
++
++	para->ndpa_fc = cpu_to_le16(RTW89_H2C_SND_NDPA_FC);
++	para->ndpa_dur = cpu_to_le16(100);
++	ether_addr_copy(para->ndpa_ra, slot->addr);
++	ether_addr_copy(para->ndpa_ta, ta);
++	para->ndpa_dialog = le32_encode_bits(slot->is_he ? 1 : 0,
++					     RTW89_H2C_SND_DIALOG_IS_HE) |
++			    le32_encode_bits(dialog_token & 0x3f,
++					     RTW89_H2C_SND_DIALOG_TOKEN_MASK);
++
++	if (slot->is_he) {
++		u32 ru_end = rtw89_mac_bf_he_ru_end_idx(slot->bw);
++		u32 he_sta =
++			u32_encode_bits(slot->aid, RTW89_H2C_SND_HE_STA_AID_MASK) |
++			u32_encode_bits(ru_end, RTW89_H2C_SND_HE_STA_RU_END_MASK) |
++			u32_encode_bits(slot->ng16 ? 2 : 0, RTW89_H2C_SND_HE_STA_FB_NG_MASK) |
++			RTW89_H2C_SND_HE_STA_DISAMB |
++			RTW89_H2C_SND_HE_STA_CB |
++			u32_encode_bits(slot->nc, RTW89_H2C_SND_HE_STA_NC_MASK);
++
++		para->he_sta_info[0] = cpu_to_le32(he_sta);
++		ndpa_d0 = u32_encode_bits(21, RTW89_H2C_SND_WD_D0_PKTSIZE_MASK) |
++			  u32_encode_bits(100, RTW89_H2C_SND_WD_D0_NDPA_DUR_MASK);
++		ndpa_d2 = RTW89_H2C_SND_WD_D2_HE_NDPA;
++		ndp_d1 = u32_encode_bits(RTW89_HW_RATE_HE_NSS2_MCS0,
++					 RTW89_H2C_SND_WD_D1_DATARATE_MASK) |
++			 u32_encode_bits(slot->mac_id,
++					 RTW89_H2C_SND_WD_D1_MACID_MASK) |
++			 u32_encode_bits(slot->bw,
++					 RTW89_H2C_SND_WD_D1_DATA_BW_MASK) |
++			 u32_encode_bits(RTW89_GILTF_2XHE08,
++					 RTW89_H2C_SND_WD_D1_GI_LTF_MASK);
++		ndp_d2 = RTW89_H2C_SND_WD_D2_HE_NDP;
++	} else {
++		u16 vht_sta = u16_encode_bits(slot->aid, RTW89_H2C_SND_VHT_STA_AID_MASK) |
++			      u16_encode_bits(slot->nc, RTW89_H2C_SND_VHT_STA_NC_MASK);
++
++		para->vht_sta_info[0] = cpu_to_le16(vht_sta);
++		ndpa_d0 = u32_encode_bits(19, RTW89_H2C_SND_WD_D0_PKTSIZE_MASK) |
++			  u32_encode_bits(100, RTW89_H2C_SND_WD_D0_NDPA_DUR_MASK);
++		ndpa_d2 = RTW89_H2C_SND_WD_D2_VHT_NDPA;
++		ndp_d1 = u32_encode_bits(RTW89_HW_RATE_VHT_NSS2_MCS0,
++					 RTW89_H2C_SND_WD_D1_DATARATE_MASK) |
++			 u32_encode_bits(slot->mac_id,
++					 RTW89_H2C_SND_WD_D1_MACID_MASK) |
++			 u32_encode_bits(slot->bw,
++					 RTW89_H2C_SND_WD_D1_DATA_BW_MASK);
++		ndp_d2 = RTW89_H2C_SND_WD_D2_VHT_NDP;
++	}
++
++	ndpa_d1 = u32_encode_bits(RTW89_HW_RATE_OFDM6,
++				  RTW89_H2C_SND_WD_D1_DATARATE_MASK) |
++		  u32_encode_bits(slot->mac_id,
++				  RTW89_H2C_SND_WD_D1_MACID_MASK);
++
++	para->wd[0].d0 = cpu_to_le32(ndpa_d0);
++	para->wd[0].d1 = cpu_to_le32(ndpa_d1);
++	para->wd[0].d2 = cpu_to_le32(ndpa_d2);
++	para->wd[1].d1 = cpu_to_le32(ndp_d1);
++	para->wd[1].d2 = cpu_to_le32(ndp_d2);
++
++	para->f2p_type = RTW89_H2C_SND_F2P_TYPE_ADD;
++	para->f2p_idx = slot->f2p_idx;
++	para->f2p_period = cpu_to_le16(RTW89_AP_SU_BFER_PERIOD_MS);
++	para->f2p_ctrl = le32_encode_bits(BIT(slot->txbf_idx),
++					  RTW89_H2C_SND_F2P_CTRL_BMAP_MASK) |
++			 cpu_to_le32(RTW89_H2C_SND_F2P_CTRL_SND_EN);
++
++	ret = rtw89_fw_h2c_set_snd_para(rtwdev, para);
++	kfree(para);
++	return ret;
++}
++
++static void rtw89_mac_bf_bfer_assoc_ax(struct rtw89_dev *rtwdev,
++				       struct rtw89_vif_link *rtwvif_link,
++				       struct rtw89_sta_link *rtwsta_link)
++{
++	struct ieee80211_vif *vif = rtwvif_link_to_vif(rtwvif_link);
++	struct ieee80211_sta *sta = rtwsta_link_to_sta(rtwsta_link);
++	const struct rtw89_chan *chan = rtw89_chan_get(rtwdev, rtwvif_link->chanctx_idx);
++	struct rtw89_su_bfer_info *bfer = &rtwdev->su_bfer;
++	struct rtw89_su_bfer_slot *slot = NULL;
++	struct ieee80211_link_sta *link_sta;
++	bool is_he = false, ng16 = false, bfee_cap = false, was_active = false;
++	u8 sta_bw = RTW89_CHANNEL_WIDTH_20;
++	u8 rx_nss = 1, bw, nc, token;
++	u8 sta_addr[ETH_ALEN];
++	u8 mac_idx = rtwvif_link->mac_idx;
++	u16 aid = sta->aid;
++	int i, slot_idx = -1, ret;
++
++	if (vif->type != NL80211_IFTYPE_AP || !rtw89_ap_su_bfer_supported(rtwdev))
++		return;
++
++	if (!aid || aid > 2007)
++		return;
++
++	rcu_read_lock();
++	link_sta = rtw89_sta_rcu_dereference_link(rtwsta_link, true);
++	if (link_sta->he_cap.has_he &&
++	    (link_sta->he_cap.he_cap_elem.phy_cap_info[4] &
++	     IEEE80211_HE_PHY_CAP4_SU_BEAMFORMEE)) {
++		bfee_cap = true;
++		is_he = true;
++		ng16 = !!(link_sta->he_cap.he_cap_elem.phy_cap_info[5] &
++			  IEEE80211_HE_PHY_CAP5_NG16_SU_FEEDBACK);
++	} else if (link_sta->vht_cap.vht_supported &&
++		   (link_sta->vht_cap.cap & IEEE80211_VHT_CAP_SU_BEAMFORMEE_CAPABLE)) {
++		bfee_cap = true;
++		is_he = false;
++	}
++	sta_bw = link_sta->bandwidth;
++	rx_nss = max_t(u8, link_sta->rx_nss, 1);
++	ether_addr_copy(sta_addr, link_sta->addr);
++	rcu_read_unlock();
++
++	if (!bfee_cap)
++		return;
++
++	for (i = 0; i < RTW89_AP_SU_BFER_MAX_SLOTS; i++) {
++		if (bfer->slots[i].active &&
++		    bfer->slots[i].mac_id == rtwsta_link->mac_id) {
++			slot = &bfer->slots[i];
++			slot_idx = i;
++			was_active = true;
++			break;
++		}
++		if (!bfer->slots[i].active && slot_idx < 0)
++			slot_idx = i;
++	}
++
++	if (slot_idx < 0) {
++		rtw89_debug(rtwdev, RTW89_DBG_BF,
++			    "AP SU-BFER slots full (%u), skipping mac_id %u\n",
++			    bfer->active_cnt, rtwsta_link->mac_id);
++		return;
++	}
++
++	slot = &bfer->slots[slot_idx];
++	bw = min_t(u8, min_t(u8, chan->band_width, sta_bw),
++		   RTW89_CHANNEL_WIDTH_160);
++	nc = min_t(u8, min_t(u8, rx_nss, rtwdev->hal.tx_nss), 2) - 1;
++
++	ret = rtw89_mac_bf_bfer_hw_init_ax(rtwdev, mac_idx);
++	if (ret)
++		return;
++
++	slot->is_he = is_he;
++	slot->ng16 = ng16;
++	slot->mac_id = rtwsta_link->mac_id;
++	slot->mac_idx = mac_idx;
++	slot->bw = bw;
++	slot->nc = nc;
++	slot->txbf_idx = slot_idx;
++	slot->f2p_idx = slot_idx;
++	slot->aid = aid;
++	slot->csi_buf_idx = rtw89_mac_bf_csi_buf_idx(slot_idx, bw);
++	ether_addr_copy(slot->addr, sta_addr);
++
++	ret = rtw89_mac_bf_set_csi_buf_idx_ax(rtwdev, mac_idx, slot->mac_id,
++					      slot->txbf_idx, slot->csi_buf_idx);
++	if (ret) {
++		if (!was_active)
++			memset(slot, 0, sizeof(*slot));
++		return;
++	}
++
++	if (!was_active && bfer->active_cnt == 0)
++		rtw89_mac_bf_set_rxd_zld_en_ax(rtwdev, mac_idx, true);
++
++	token = (++bfer->dialog_token) & 0x3f;
++	if (!token)
++		token = (++bfer->dialog_token) & 0x3f;
++
++	ret = rtw89_mac_bf_send_su_snd(rtwdev, slot, vif->addr, token, true);
++	if (ret) {
++		rtw89_warn(rtwdev,
++			   "AP SU-BFER failed to start FW sounding for mac_id %u: %d\n",
++			   slot->mac_id, ret);
++		if (!was_active) {
++			rtw89_mac_bf_set_csi_buf_idx_ax(rtwdev, mac_idx, 0xff,
++							slot->txbf_idx, 0);
++			if (bfer->active_cnt == 0)
++				rtw89_mac_bf_set_rxd_zld_en_ax(rtwdev, mac_idx, false);
++			memset(slot, 0, sizeof(*slot));
++		}
++		return;
++	}
++
++	slot->active = true;
++	slot->sounding_running = true;
++	if (!was_active)
++		bfer->active_cnt++;
++
++	rtw89_debug(rtwdev, RTW89_DBG_BF,
++		    "AP SU-BFER started slot=%u mac_id=%u aid=%u mode=%s bw=%u nc=%u csi_buf=0x%03x\n",
++		    slot_idx, slot->mac_id, slot->aid,
++		    slot->is_he ? "HE" : "VHT", slot->bw, slot->nc,
++		    slot->csi_buf_idx);
++}
++
++void rtw89_mac_bf_bfer_disassoc(struct rtw89_dev *rtwdev,
++				struct rtw89_vif_link *rtwvif_link,
++				struct rtw89_sta_link *rtwsta_link)
++{
++	struct rtw89_su_bfer_info *bfer = &rtwdev->su_bfer;
++	bool fw_ok = test_bit(RTW89_FLAG_RUNNING, rtwdev->flags) &&
++		     test_bit(RTW89_FLAG_FW_RDY, rtwdev->flags) &&
++		     !test_bit(RTW89_FLAG_SER_HANDLING, rtwdev->flags);
++	int i;
++
++	if (!bfer->active_cnt)
++		return;
++
++	for (i = 0; i < RTW89_AP_SU_BFER_MAX_SLOTS; i++) {
++		struct rtw89_su_bfer_slot *slot = &bfer->slots[i];
++
++		if (!slot->active || slot->mac_id != rtwsta_link->mac_id)
++			continue;
++
++		if (fw_ok && slot->sounding_running)
++			rtw89_mac_bf_send_su_snd(rtwdev, slot, NULL, 0, false);
++
++		if (fw_ok)
++			rtw89_mac_bf_set_csi_buf_idx_ax(rtwdev, slot->mac_idx,
++							0xff, slot->txbf_idx, 0);
++
++		rtw89_debug(rtwdev, RTW89_DBG_BF,
++			    "AP SU-BFER stopped slot=%u mac_id=%u\n",
++			    i, slot->mac_id);
++
++		if (bfer->active_cnt > 0)
++			bfer->active_cnt--;
++
++		if (fw_ok && bfer->active_cnt == 0)
++			rtw89_mac_bf_set_rxd_zld_en_ax(rtwdev, slot->mac_idx, false);
++
++		memset(slot, 0, sizeof(*slot));
++		break;
++	}
++}
++
++void rtw89_mac_bf_bfer_stop(struct rtw89_dev *rtwdev)
++{
++	struct rtw89_su_bfer_info *bfer = &rtwdev->su_bfer;
++	bool fw_ok = test_bit(RTW89_FLAG_RUNNING, rtwdev->flags) &&
++		     test_bit(RTW89_FLAG_FW_RDY, rtwdev->flags) &&
++		     !test_bit(RTW89_FLAG_SER_HANDLING, rtwdev->flags);
++	u8 zld_cleared_mask = 0;
++	int i;
++
++	for (i = 0; i < RTW89_AP_SU_BFER_MAX_SLOTS; i++) {
++		struct rtw89_su_bfer_slot *slot = &bfer->slots[i];
++
++		if (!slot->active)
++			continue;
++
++		if (fw_ok && slot->sounding_running)
++			rtw89_mac_bf_send_su_snd(rtwdev, slot, NULL, 0, false);
++
++		if (fw_ok) {
++			rtw89_mac_bf_set_csi_buf_idx_ax(rtwdev, slot->mac_idx,
++							0xff, slot->txbf_idx, 0);
++			if (!(zld_cleared_mask & BIT(slot->mac_idx))) {
++				rtw89_mac_bf_set_rxd_zld_en_ax(rtwdev,
++							       slot->mac_idx,
++							       false);
++				zld_cleared_mask |= BIT(slot->mac_idx);
++			}
++		}
++
++		memset(slot, 0, sizeof(*slot));
++	}
++
++	bfer->active_cnt = 0;
++	bfer->hw_inited = false;
++}
++
++ssize_t rtw89_mac_bf_su_bfer_dump(struct rtw89_dev *rtwdev,
++				  char *buf, size_t bufsz)
++{
++	static const u16 bw_mhz[] = { 20, 40, 80, 160 };
++	struct rtw89_su_bfer_info *bfer = &rtwdev->su_bfer;
++	bool running = test_bit(RTW89_FLAG_RUNNING, rtwdev->flags);
++	char *p = buf, *end = buf + bufsz;
++	int i;
++
++	p += scnprintf(p, end - p,
++		       "ap_su_bfer: %s (param=%u ap_fw=%u tx_nss=%u hw_inited=%u)\n",
++		       rtw89_ap_su_bfer_supported(rtwdev) ? "enabled" : "disabled",
++		       rtw89_ap_su_bfer, rtw89_is_ap_fw(rtwdev),
++		       rtwdev->hal.tx_nss, bfer->hw_inited);
++	p += scnprintf(p, end - p, "active_slots: %u / %u\n",
++		       bfer->active_cnt, RTW89_AP_SU_BFER_MAX_SLOTS);
++
++	if (running && rtw89_is_rtl8852c_mac(rtwdev)) {
++		u32 bfmer_ctrl = rtw89_read32(rtwdev, R_AX_BFMER_CTRL_0);
++		u32 rxd_zld = rtw89_read32(rtwdev, R_AX_RXD_ZLD_EN);
++
++		p += scnprintf(p, end - p,
++			       "hw_regs: BFMER_CTRL_0=0x%08x RXD_ZLD_EN=0x%08x\n",
++			       bfmer_ctrl, rxd_zld);
++	}
++
++	for (i = 0; i < RTW89_AP_SU_BFER_MAX_SLOTS; i++) {
++		const struct rtw89_su_bfer_slot *slot = &bfer->slots[i];
++		u16 snd_sts = 0;
++		u16 mhz;
++
++		if (!slot->active)
++			continue;
++
++		mhz = slot->bw < ARRAY_SIZE(bw_mhz) ? bw_mhz[slot->bw] : 0;
++		if (running && rtw89_is_rtl8852c_mac(rtwdev)) {
++			u32 sts_reg = rtw89_mac_reg_by_idx(rtwdev,
++							   R_AX_SND_STS_BASE,
++							   slot->mac_idx) +
++				      2 * slot->txbf_idx;
++			snd_sts = rtw89_read16(rtwdev, sts_reg);
++		}
++
++		p += scnprintf(p, end - p,
++			       "slot[%d]: mac_id=%u aid=%u addr=%pM mode=%s bw=%uMHz nc=%u ng16=%u txbf_idx=%u csi_buf=0x%03x f2p_idx=%u period=%ums running=%u hw_sts=0x%04x (ok=%u)\n",
++			       i, slot->mac_id, slot->aid, slot->addr,
++			       slot->is_he ? "HE" : "VHT", mhz, slot->nc,
++			       slot->ng16, slot->txbf_idx, slot->csi_buf_idx,
++			       slot->f2p_idx, RTW89_AP_SU_BFER_PERIOD_MS,
++			       slot->sounding_running, snd_sts,
++			       !!(snd_sts & B_AX_SND_STS_OK));
++	}
++
++	return p - buf;
++}
++
+ static void rtw89_mac_bf_assoc_ax(struct rtw89_dev *rtwdev,
+ 				  struct rtw89_vif_link *rtwvif_link,
+ 				  struct rtw89_sta_link *rtwsta_link)
+ {
++	struct ieee80211_vif *vif = rtwvif_link_to_vif(rtwvif_link);
+ 	struct ieee80211_link_sta *link_sta;
+ 	bool has_beamformer_cap;
+ 
++	if (vif->type == NL80211_IFTYPE_AP && rtw89_ap_su_bfer_supported(rtwdev))
++		rtw89_mac_bf_bfer_assoc_ax(rtwdev, rtwvif_link, rtwsta_link);
++
+ 	rcu_read_lock();
+ 
+ 	link_sta = rtw89_sta_rcu_dereference_link(rtwsta_link, true);
+@@ -6967,6 +7476,9 @@
+ {
+ 	struct ieee80211_vif *vif = rtwvif_link_to_vif(rtwvif_link);
+ 
++	if (vif->type == NL80211_IFTYPE_AP)
++		rtw89_mac_bf_bfer_disassoc(rtwdev, rtwvif_link, rtwsta_link);
++
+ 	if (vif->type == NL80211_IFTYPE_AP &&
+ 	    test_bit(RTW89_FLAG_BFEE_MON, rtwdev->flags))
+ 		return;
+--- a/drivers/net/wireless/realtek/rtw89/mac.h
++++ b/drivers/net/wireless/realtek/rtw89/mac.h
+@@ -1518,6 +1518,13 @@
+ void rtw89_mac_bf_disassoc(struct rtw89_dev *rtwdev,
+ 			   struct rtw89_vif_link *rtwvif_link,
+ 			   struct rtw89_sta_link *rtwsta_link);
++void rtw89_mac_bf_bfer_rf_init(struct rtw89_dev *rtwdev);
++void rtw89_mac_bf_bfer_disassoc(struct rtw89_dev *rtwdev,
++				struct rtw89_vif_link *rtwvif_link,
++				struct rtw89_sta_link *rtwsta_link);
++void rtw89_mac_bf_bfer_stop(struct rtw89_dev *rtwdev);
++ssize_t rtw89_mac_bf_su_bfer_dump(struct rtw89_dev *rtwdev,
++				  char *buf, size_t bufsz);
+ void rtw89_mac_bf_set_gid_table(struct rtw89_dev *rtwdev, struct ieee80211_vif *vif,
+ 				struct ieee80211_bss_conf *conf);
+ void rtw89_mac_bf_monitor_calc(struct rtw89_dev *rtwdev,
+--- a/drivers/net/wireless/realtek/rtw89/phy.c
++++ b/drivers/net/wireless/realtek/rtw89/phy.c
+@@ -6113,6 +6113,119 @@
+ 	rtw89_phy_antdiv_reg_init(rtwdev);
+ }
+ 
++static const u8 rtw89_ap_thermal_duty_tbl[] = { 100, 80, 60, 40, 30 };
++
++void rtw89_phy_ap_thermal_thresholds(struct rtw89_dev *rtwdev,
++				     u8 *th_hi, u8 *th_lo)
++{
++	/* Calibrated against OEM rtw_ther_default_mib & TL-7DR6430 ther.conf:
++	 * - RTL8852C  (5G):  raw 52 ~= 95.5C, raw 49 ~= 88.0C (normal 65-80C = raw 40-46)
++	 * - RTL8192XB (2.4G): raw 51 ~= 106.9C, raw 48 ~= 99.3C (normal 65-80C = raw 35-40)
++	 */
++	if (rtwdev->chip->chip_id == RTL8852C) {
++		*th_hi = 52;
++		*th_lo = 49;
++	} else {
++		*th_hi = 51;
++		*th_lo = 48;
++	}
++}
++
++int rtw89_phy_ap_thermal_to_c(struct rtw89_dev *rtwdev, u8 raw)
++{
++	if (!raw)
++		return 0;
++
++	if (rtwdev->chip->chip_id == RTL8852C)
++		return ((int)raw * 2517 - 35366) / 1000;
++
++	return ((int)raw * 2553 - 23252) / 1000;
++}
++
++u8 rtw89_phy_thermal_duty_pct(struct rtw89_dev *rtwdev)
++{
++	u8 lv = rtwdev->hal.thermal_prot_lv;
++
++	if (rtw89_ap_thermal_guard_supported(rtwdev)) {
++		lv = min_t(u8, lv, ARRAY_SIZE(rtw89_ap_thermal_duty_tbl) - 1);
++		return rtw89_ap_thermal_duty_tbl[lv];
++	}
++
++	if (!lv || lv > RTW89_THERMAL_PROT_LV_MAX)
++		return 100;
++
++	return 100 - lv * RTW89_THERMAL_PROT_STEP;
++}
++
++void rtw89_phy_thermal_protect_reset(struct rtw89_dev *rtwdev)
++{
++	struct rtw89_hal *hal = &rtwdev->hal;
++
++	if (!hal->thermal_prot_lv)
++		return;
++
++	if (test_bit(RTW89_FLAG_RUNNING, rtwdev->flags) &&
++	    test_bit(RTW89_FLAG_FW_RDY, rtwdev->flags) &&
++	    !test_bit(RTW89_FLAG_SER_HANDLING, rtwdev->flags))
++		rtw89_fw_h2c_tx_duty_pct(rtwdev, 100);
++
++	hal->thermal_prot_lv = 0;
++}
++
++ssize_t rtw89_phy_thermal_dump(struct rtw89_dev *rtwdev,
++			       char *buf, size_t bufsz)
++{
++	struct rtw89_phy_stat *phystat = &rtwdev->phystat;
++	struct rtw89_hal *hal = &rtwdev->hal;
++	bool running = test_bit(RTW89_FLAG_RUNNING, rtwdev->flags);
++	bool ap_guard = rtw89_ap_thermal_guard_supported(rtwdev);
++	bool dm_disabled = !!(hal->disabled_dm_bitmap & BIT(RTW89_DM_THERMAL_PROTECT));
++	char *p = buf, *end = buf + bufsz;
++	u8 th_hi = 0, th_lo = 0, cur_max = 0;
++	int i;
++
++	for (i = 0; i < rtwdev->chip->rf_path_num; i++) {
++		u8 cur = running ? rtw89_chip_get_thermal(rtwdev, i) : 0;
++		unsigned long avg = ewma_thermal_read(&phystat->avg_thermal[i]);
++
++		cur_max = max(cur_max, cur);
++		if (ap_guard)
++			p += scnprintf(p, end - p,
++				       "path[%d]: raw=%u (~%dC) avg=%lu (~%dC)\n",
++				       i, cur, rtw89_phy_ap_thermal_to_c(rtwdev, cur),
++				       avg, rtw89_phy_ap_thermal_to_c(rtwdev, avg));
++		else
++			p += scnprintf(p, end - p, "path[%d]: raw=%u avg=%lu\n",
++				       i, cur, avg);
++	}
++
++	if (ap_guard) {
++		u8 raw = cur_max ?: phystat->last_thermal_max;
++
++		rtw89_phy_ap_thermal_thresholds(rtwdev, &th_hi, &th_lo);
++		p += scnprintf(p, end - p,
++			       "max: raw=%u (~%dC) last_track_max=%u\n",
++			       raw, rtw89_phy_ap_thermal_to_c(rtwdev, raw),
++			       phystat->last_thermal_max);
++		p += scnprintf(p, end - p,
++			       "ap_thermal_guard: %s (th_hi=%u/~%dC th_lo=%u/~%dC)\n",
++			       dm_disabled ? "disabled_by_dm" : "enabled",
++			       th_hi, rtw89_phy_ap_thermal_to_c(rtwdev, th_hi),
++			       th_lo, rtw89_phy_ap_thermal_to_c(rtwdev, th_lo));
++	} else {
++		p += scnprintf(p, end - p, "max: raw=%u last_track_max=%u\n",
++			       cur_max, phystat->last_thermal_max);
++		p += scnprintf(p, end - p, "thermal_prot_th: %u\n",
++			       hal->thermal_prot_th);
++	}
++
++	p += scnprintf(p, end - p, "level: %u\ntx_duty: %u%%\n",
++		       hal->thermal_prot_lv,
++		       rtw89_phy_thermal_duty_pct(rtwdev));
++
++	return p - buf;
++}
++
+ static void rtw89_phy_thermal_protect(struct rtw89_dev *rtwdev)
+ {
+ 	struct rtw89_phy_stat *phystat = &rtwdev->phystat;
+@@ -6120,8 +6233,35 @@
+ 	u8 th_max = phystat->last_thermal_max;
+ 	u8 lv = hal->thermal_prot_lv;
+ 
+-	if (!hal->thermal_prot_th ||
+-	    (hal->disabled_dm_bitmap & BIT(RTW89_DM_THERMAL_PROTECT)))
++	if (hal->disabled_dm_bitmap & BIT(RTW89_DM_THERMAL_PROTECT))
++		return;
++
++	if (rtw89_ap_thermal_guard_supported(rtwdev)) {
++		u8 th_hi, th_lo, duty_pct;
++		u8 max_lv = ARRAY_SIZE(rtw89_ap_thermal_duty_tbl) - 1;
++
++		rtw89_phy_ap_thermal_thresholds(rtwdev, &th_hi, &th_lo);
++
++		if (th_max >= th_hi && lv < max_lv)
++			lv++;
++		else if (th_max > 0 && th_max <= th_lo && lv > 0)
++			lv--;
++		else
++			return;
++
++		hal->thermal_prot_lv = lv;
++		duty_pct = rtw89_ap_thermal_duty_tbl[lv];
++
++		rtw89_info(rtwdev,
++			   "thermal TX duty guard: raw=%u (~%dC), level=%u/%u, tx_duty=%u%%\n",
++			   th_max, rtw89_phy_ap_thermal_to_c(rtwdev, th_max),
++			   lv, max_lv, duty_pct);
++
++		rtw89_fw_h2c_tx_duty_pct(rtwdev, duty_pct);
++		return;
++	}
++
++	if (!hal->thermal_prot_th)
+ 		return;
+ 
+ 	if (th_max > hal->thermal_prot_th && lv < RTW89_THERMAL_PROT_LV_MAX)
+--- a/drivers/net/wireless/realtek/rtw89/phy.h
++++ b/drivers/net/wireless/realtek/rtw89/phy.h
+@@ -1009,6 +1009,13 @@
+ 				enum rtw89_rf_path rf_path,
+ 				void *extra_data);
+ void rtw89_phy_dm_init(struct rtw89_dev *rtwdev);
++u8 rtw89_phy_thermal_duty_pct(struct rtw89_dev *rtwdev);
++int rtw89_phy_ap_thermal_to_c(struct rtw89_dev *rtwdev, u8 raw);
++void rtw89_phy_ap_thermal_thresholds(struct rtw89_dev *rtwdev,
++				     u8 *th_hi, u8 *th_lo);
++void rtw89_phy_thermal_protect_reset(struct rtw89_dev *rtwdev);
++ssize_t rtw89_phy_thermal_dump(struct rtw89_dev *rtwdev,
++			       char *buf, size_t bufsz);
+ const struct rtw89_phy_rfe_table_set *
+ rtw89_phy_find_rfe_tables(struct rtw89_dev *rtwdev);
+ void rtw89_phy_route_rfe_gpio(struct rtw89_dev *rtwdev, enum rtw89_rf_path path,
+--- a/drivers/net/wireless/realtek/rtw89/reg.h
++++ b/drivers/net/wireless/realtek/rtw89/reg.h
+@@ -3248,6 +3248,15 @@
+ #define R_AX_PHYINFO_ERR_ISR 0xCCFC
+ #define R_AX_PHYINFO_ERR_ISR_C1 0xECFC
+ 
++#define R_AX_SND_STS_BASE 0xCD00
++#define R_AX_SND_STS_BASE_C1 0xED00
++#define B_AX_SND_STS_OK BIT(9)
++
++#define R_AX_CSI_BUFFER_INDEX 0xCD2C
++#define R_AX_CSI_BUFFER_INDEX_C1 0xED2C
++#define B_AX_CSI_BUF_IDX_MASK GENMASK(19, 8)
++#define B_AX_CSI_MACID_MASK GENMASK(7, 0)
++
+ #define R_AX_BFMER_CTRL_0 0xCD78
+ #define R_AX_BFMER_CTRL_0_C1 0xED78
+ #define B_AX_BFMER_HE_CSI_OFFSET_MASK GENMASK(31, 24)
+@@ -3333,6 +3342,9 @@
+ 
+ #define R_AX_RX_FLTR_OPT 0xCE20
+ #define R_AX_RX_FLTR_OPT_C1 0xEE20
++#define R_AX_RXD_ZLD_EN 0xCE30
++#define R_AX_RXD_ZLD_EN_C1 0xEE30
++#define B_AX_RXD_ZLD_EN BIT(0)
+ #define B_AX_UID_FILTER_MASK GENMASK(31, 24)
+ #define B_AX_UNSPT_FILTER_SH 22
+ #define B_AX_UNSPT_FILTER_MASK GENMASK(23, 22)

@@ -174,7 +174,7 @@ function iface_setup(config) {
 	else
 		append('bss', config.ifname);
 
-	if (config.multicast_to_unicast !== false || config.proxy_arp)
+	if (config.bridge && (config.multicast_to_unicast !== false || config.proxy_arp))
 		config.ap_isolate = 1;
 
 	if (config.proxy_arp)
@@ -183,6 +183,7 @@ function iface_setup(config) {
 	append('bssid', config.macaddr);
 	config.ssid2 = config.ssid;
 	config.wmm_enabled = 1;
+	set_default(config, 'uapsd_advertisement_enabled', 1);
 	append_string_vars(config, [ 'ssid2' ]);
 
 	/* vendor_elements is a single concatenated hex blob, not one per line */
@@ -598,7 +599,7 @@ function default_group_mgmt_cipher(config) {
 	return 'AES-128-CMAC';
 }
 
-function iface_mfp(config) {
+function iface_mfp(config, phy_features) {
 	let override_mfp = config.rsn_override_mfp || config.rsn_override_mfp_2;
 
 	if ((!config.ieee80211w && !override_mfp) || config.wpa < 2) {
@@ -608,7 +609,8 @@ function iface_mfp(config) {
 
 	config.group_mgmt_cipher = config.ieee80211w_mgmt_cipher ?? default_group_mgmt_cipher(config);
 
-	set_default(config, 'beacon_prot', 1);
+	if (phy_features?.beacon_protection)
+		set_default(config, 'beacon_prot', 1);
 
 	append_vars(config, [
 		'ieee80211w', 'group_mgmt_cipher', 'beacon_prot', 'ocv',
@@ -765,7 +767,7 @@ export function generate(interface, data, config, vlans, stas, phy_features) {
 
 	iface_roaming(config);
 
-	iface_mfp(config);
+	iface_mfp(config, phy_features);
 
 	iface_transition_disable(config);
 

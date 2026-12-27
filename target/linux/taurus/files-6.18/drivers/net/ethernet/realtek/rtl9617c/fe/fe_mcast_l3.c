@@ -898,6 +898,30 @@ static bool rtl_fe_mcast_l3_resolve_egress(struct rtl_fe_mcast_l3 *l3,
 	}
 }
 
+static bool rtl_fe_mcast_l3_is_ipmr_parent(struct rtl_fe_mcast_l3 *l3,
+					   int br_ifindex,
+					   const struct rtl_mc_key *key)
+{
+	struct rtl_fe_mcast_l3_route *r;
+	__be32 src4, dst4;
+
+	if (!l3 || !atomic_read(&l3->route_count))
+		return false;
+
+	src4 = htonl(key->source);
+	dst4 = htonl(key->group);
+	list_for_each_entry(r, &l3->routes, list) {
+		if (r->family != RTNL_FAMILY_IPMR)
+			continue;
+		if (!rtl_fe_mcast_l3_addr_match(r, RTNL_FAMILY_IPMR,
+						src4, dst4, NULL, NULL))
+			continue;
+		if (rtl_fe_mcast_l3_in_vif_match(l3, r, br_ifindex))
+			return true;
+	}
+	return false;
+}
+
 static bool rtl_fe_mcast_l3_resolve_l2_bridge(struct rtl_fe *fe,
 					      struct net_device *brdev,
 					      struct net_device *in_dev,
@@ -914,6 +938,8 @@ static bool rtl_fe_mcast_l3_resolve_l2_bridge(struct rtl_fe *fe,
 		return false;
 	if (!netif_is_bridge_master(brdev) || !netif_running(brdev) ||
 	    br_vlan_enabled(brdev) || !br_multicast_enabled(brdev))
+		return false;
+	if (rtl_fe_mcast_l3_is_ipmr_parent(fe->mcast_l3, brdev->ifindex, key))
 		return false;
 	if (in_port->wifi_id)
 		return false;
@@ -1319,14 +1345,14 @@ static void rtl_fe_mcast_l3_reconcile(struct rtl_fe_mcast_l3 *l3,
 		struct net_device *brdev = __dev_get_by_index(&init_net,
 							      meta->out_ifindex);
 
-		if (fe_hit)
-			br_fdb_refresh_offload(in_dev, meta->src_mac, 0, true);
 		if (!rtl_fe_mcast_l3_resolve_l2_bridge(fe, brdev, in_dev,
 						       in_port, meta->src_mac,
 						       meta->dmac, &key, &eg)) {
 			rtl_fe_delete(fe, flow);
 			return;
 		}
+		if (fe_hit)
+			br_fdb_refresh_offload(in_dev, meta->src_mac, 0, true);
 	} else {
 		if (!rtl_fe_mcast_l3_resolve_egress(l3, meta->route,
 						    meta->in_ifindex,
@@ -1520,6 +1546,20 @@ static bool rtl_fe_mcast_l3_extract_ports(struct sk_buff *skb,
 	return true;
 }
 
+static bool __maybe_unused
+rtl_fe_mcast_l3_gso_unsupported(const struct sk_buff *skb)
+{
+	unsigned int gso_type;
+
+	if (!skb_is_gso(skb))
+		return false;
+	if (skb->encapsulation)
+		return true;
+	gso_type = skb_shinfo(skb)->gso_type;
+	return !(gso_type & SKB_GSO_UDP_L4) ||
+	       (gso_type & ~(SKB_GSO_UDP_L4 | SKB_GSO_FRAGLIST));
+}
+
 static unsigned int rtl_fe_mcast_l3_hook_v4(void *priv, struct sk_buff *skb,
 					    const struct nf_hook_state *state)
 {
@@ -1532,7 +1572,7 @@ static unsigned int rtl_fe_mcast_l3_hook_v4(void *priv, struct sk_buff *skb,
 	if (!rtl_fe_mcast_hw_enabled() || !rtl_fe_is_enabled(l3->fe) ||
 	    !rtl_fe_has_bindings(l3->fe) || !atomic_read(&l3->route_count))
 		return NF_ACCEPT;
-	if (!state->in || !state->out || skb_is_gso(skb) ||
+	if (!state->in || !state->out || rtl_fe_mcast_l3_gso_unsupported(skb) ||
 	    skb_vlan_tag_present(skb) || !(IPCB(skb)->flags & IPSKB_FORWARDED))
 		return NF_ACCEPT;
 	if (!pskb_may_pull(skb, sizeof(*iph)))
@@ -1585,7 +1625,7 @@ static unsigned int rtl_fe_mcast_l3_hook_v6(void *priv, struct sk_buff *skb,
 	if (!rtl_fe_mcast_hw_enabled() || !rtl_fe_is_enabled(l3->fe) ||
 	    !rtl_fe_has_bindings(l3->fe) || !atomic_read(&l3->route_count))
 		return NF_ACCEPT;
-	if (!state->in || !state->out || skb_is_gso(skb) ||
+	if (!state->in || !state->out || rtl_fe_mcast_l3_gso_unsupported(skb) ||
 	    skb_vlan_tag_present(skb) ||
 	    !(IP6CB(skb)->flags & IP6SKB_FORWARDED))
 		return NF_ACCEPT;

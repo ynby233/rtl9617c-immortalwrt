@@ -1,0 +1,160 @@
+Subject: [PATCH] mac80211: fix PS EOSP flag leak, 4-addr AP_VLAN teardown notify, and PS AQL bypass
+
+- Clear WLAN_STA_SP in ieee80211_tx_status_ext() when a frame carrying
+  IEEE80211_TX_STATUS_EOSP fails for a sleeping station (early-return
+  filtered path) or completes via the encap/no-skb path, preventing permanent
+  service-period lockups.
+- Notify drivers via drv_sta_set_4addr(..., false) in ieee80211_change_station()
+  when moving a 4-addr station from an AP_VLAN back to master AP (or non-4-addr
+  VLAN) after clearing old vlan->u.vlan.sta and updating sta->sdata.
+- Export ieee80211_tx_dequeue_ps() to dequeue PS-Poll / U-APSD response frames
+  bypassing the AQL pending-airtime gate while keeping tx_time_est accounting
+  intact.
+
+diff --git a/include/net/mac80211.h b/include/net/mac80211.h
+index e6411b8..408a65f 100644
+--- a/include/net/mac80211.h
++++ b/include/net/mac80211.h
+@@ -8063,6 +8063,21 @@ static inline struct sk_buff *ieee80211_tx_dequeue_ni(struct ieee80211_hw *hw,
+ 	return skb;
+ }
+ 
++/**
++ * ieee80211_tx_dequeue_ps - dequeue a PS response packet bypassing AQL gate
++ *
++ * Like ieee80211_tx_dequeue_ni() but skips the AQL pending airtime check so
++ * PS-Poll / U-APSD service period responses are never stalled by AQL while
++ * still accounting tx_time_est normally.
++ *
++ * @hw: pointer as obtained from ieee80211_alloc_hw()
++ * @txq: pointer obtained from station
++ *
++ * Return: the skb if successful, %NULL if no frame was available.
++ */
++struct sk_buff *ieee80211_tx_dequeue_ps(struct ieee80211_hw *hw,
++					struct ieee80211_txq *txq);
++
+ /**
+  * ieee80211_handle_wake_tx_queue - mac80211 handler for wake_tx_queue callback
+  *
+diff --git a/net/mac80211/cfg.c b/net/mac80211/cfg.c
+index d22bb2c..caa1fa2 100644
+--- a/net/mac80211/cfg.c
++++ b/net/mac80211/cfg.c
+@@ -2982,23 +2982,29 @@ static int ieee80211_change_station(struct wiphy *wiphy,
+ 		return err;
+ 
+ 	if (params->vlan && params->vlan != sta->sdata->dev) {
++		bool clear_4addr = false;
++
+ 		vlansdata = IEEE80211_DEV_TO_SUB_IF(params->vlan);
+ 
+ 		if (params->vlan->ieee80211_ptr->use_4addr) {
+ 			err = ieee80211_set_sta_4addr(local, vlansdata, sta);
+ 			if (err)
+ 				return err;
+-
+ 		}
+ 
+ 		if (sta->sdata->vif.type == NL80211_IFTYPE_AP_VLAN &&
+-		    sta->sdata->u.vlan.sta)
++		    sta->sdata->u.vlan.sta) {
+ 			RCU_INIT_POINTER(sta->sdata->u.vlan.sta, NULL);
++			if (!params->vlan->ieee80211_ptr->use_4addr)
++				clear_4addr = true;
++		}
+ 
+ 		if (test_sta_flag(sta, WLAN_STA_AUTHORIZED))
+ 			ieee80211_vif_dec_num_mcast(sta->sdata);
+ 
+-		sta->sdata = vlansdata;
++		WRITE_ONCE(sta->sdata, vlansdata);
++		if (clear_4addr)
++			drv_sta_set_4addr(local, sdata, &sta->sta, false);
+ 		ieee80211_check_fast_rx(sta);
+ 		ieee80211_check_fast_xmit(sta);
+ 
+diff --git a/net/mac80211/status.c b/net/mac80211/status.c
+index 2e27c71..7f7b4a8 100644
+--- a/net/mac80211/status.c
++++ b/net/mac80211/status.c
+@@ -1259,12 +1259,16 @@ void ieee80211_tx_status_ext(struct ieee80211_hw *hw,
+ 							    -info->status.ack_signal);
+ 				}
+ 			} else if (test_sta_flag(sta, WLAN_STA_PS_STA)) {
++				bool eosp = !!(info->flags & IEEE80211_TX_STATUS_EOSP);
++
+ 				/*
+ 				 * The STA is in power save mode, so assume
+ 				 * that this TX packet failed because of that.
+ 				 */
+ 				if (skb)
+ 					ieee80211_handle_filtered_frame(local, sta, skb);
++				if (eosp)
++					clear_sta_flag(sta, WLAN_STA_SP);
+ 				return;
+ 			} else if (noack_success) {
+ 				/* nothing to do here, do not account as lost */
+@@ -1282,6 +1286,9 @@ void ieee80211_tx_status_ext(struct ieee80211_hw *hw,
+ 		return __ieee80211_tx_status(hw, status, rates_idx,
+ 					     retry_count);
+ 
++	if (pubsta && (info->flags & IEEE80211_TX_STATUS_EOSP))
++		clear_sta_flag(sta, WLAN_STA_SP);
++
+ 	if (acked || noack_success) {
+ 		I802_DEBUG_INC(local->dot11TransmittedFrameCount);
+ 		if (!pubsta)
+diff --git a/net/mac80211/tx.c b/net/mac80211/tx.c
+index f1f28a9..4016faa 100644
+--- a/net/mac80211/tx.c
++++ b/net/mac80211/tx.c
+@@ -4075,8 +4075,9 @@ static bool ieee80211_tx_link_stopped(struct ieee80211_sub_if_data *sdata,
+ 	return !ieee80211_ap_link_running(sdata, link_id);
+ }
+ 
+-struct sk_buff *ieee80211_tx_dequeue(struct ieee80211_hw *hw,
+-				     struct ieee80211_txq *txq)
++static struct sk_buff *__ieee80211_tx_dequeue(struct ieee80211_hw *hw,
++					      struct ieee80211_txq *txq,
++					      bool check_aql)
+ {
+ 	struct ieee80211_local *local = hw_to_local(hw);
+ 	struct txq_info *txqi = container_of(txq, struct txq_info, txq);
+@@ -4094,7 +4095,7 @@ struct sk_buff *ieee80211_tx_dequeue(struct ieee80211_hw *hw,
+ 
+ 	WARN_ON_ONCE(softirq_count() == 0);
+ 
+-	if (!ieee80211_txq_airtime_check(hw, txq))
++	if (check_aql && !ieee80211_txq_airtime_check(hw, txq))
+ 		return NULL;
+ 
+ begin:
+@@ -4273,8 +4274,27 @@ out:
+ 
+ 	return skb;
+ }
++
++struct sk_buff *ieee80211_tx_dequeue(struct ieee80211_hw *hw,
++				     struct ieee80211_txq *txq)
++{
++	return __ieee80211_tx_dequeue(hw, txq, true);
++}
+ EXPORT_SYMBOL(ieee80211_tx_dequeue);
+ 
++struct sk_buff *ieee80211_tx_dequeue_ps(struct ieee80211_hw *hw,
++					struct ieee80211_txq *txq)
++{
++	struct sk_buff *skb;
++
++	local_bh_disable();
++	skb = __ieee80211_tx_dequeue(hw, txq, false);
++	local_bh_enable();
++
++	return skb;
++}
++EXPORT_SYMBOL(ieee80211_tx_dequeue_ps);
++
+ static inline s32 ieee80211_sta_deficit(struct sta_info *sta, u8 ac)
+ {
+ 	struct airtime_info *air_info = &sta->airtime[ac];

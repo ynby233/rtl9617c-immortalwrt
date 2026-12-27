@@ -11,6 +11,7 @@
 #define RTL9617C_WIFI_HAS_MCAST 2
 #define RTL9617C_WIFI_HAS_DMA_RESET	1
 #define RTL9617C_WIFI_HAS_RECLAIM_CHAINS 1
+#define RTL9617C_WIFI_HAS_RECLAIM_CHAINS_SKIP 1
 
 struct rtl9617c_ni_dma_reset_ops {
 	void (*pre_reset)(void *ctx);
@@ -57,6 +58,13 @@ unsigned int rtl9617c_ni_wifi_radio_reclaim_chains(struct device *dev,
 						   unsigned int slot,
 						   const u32 *heads,
 						   unsigned int count);
+unsigned int rtl9617c_ni_wifi_radio_reclaim_chains_skip(struct device *dev,
+							unsigned int slot,
+							const u32 *heads,
+							unsigned int count,
+							u32 skip_dma,
+							void *skip_vaddr,
+							size_t skip_len);
 u32 rtl9617c_ni_wifi_vp_read(struct device *dev, unsigned int slot);
 int rtl9617c_ni_wifi_register_reset(struct device *dev, unsigned int slot,
 				    const struct rtl9617c_ni_dma_reset_ops *ops,
