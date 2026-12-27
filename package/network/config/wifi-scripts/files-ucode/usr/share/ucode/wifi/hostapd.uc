@@ -152,9 +152,14 @@ function device_htmode_append(config) {
 		}
 		if (config.htmode in [ 'HT40', 'HT40+', 'HT40-', 'VHT40', 'VHT80', 'VHT160', 'HE40', 'HE80', 'HE160', 'EHT40', 'EHT80', 'EHT160' ]) {
 			config.ieee80211n = 1;
-			if (!config.channel)
-				config.ht_capab = '[HT40+]';
-			else
+			if (!config.channel) {
+				if (config.htmode in [ 'HT40+', 'HT40-' ])
+					config.ht_capab = '[' + config.htmode + ']';
+				else if (config.band == '2g')
+					config.ht_capab = '[HT40+][HT40-]';
+				else
+					config.ht_capab = '[HT40+]';
+			} else
 				switch (config.hw_mode) {
 				case 'a':
 					switch (((config.channel / 4) + config.channel_offset) % 2) {

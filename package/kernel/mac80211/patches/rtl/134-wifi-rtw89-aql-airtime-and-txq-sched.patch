@@ -7,10 +7,10 @@ coexistence with RTL9617C WFO:
 
 - Advertise NL80211_EXT_FEATURE_AQL and NL80211_EXT_FEATURE_AIRTIME_FAIRNESS
   on PCIe radios, and preserve IEEE80211_TX_CTL_TX_OFFCHAN / AQL metadata.
-- Sync firmware RA reports (and seed a conservative initial basic rate on
-  association) into mac80211 sta->deflink.tx_stats.last_rate_info via
-  sanitized rate-only ieee80211_tx_status_ext(), and support 320 MHz in
-  rtw89_hw_to_rate_info_bw().
+- Sync firmware RA reports (and seed a capability-based initial rate on
+  association so AQL does not stall new 2.4 GHz STAs at 1 Mbps CCK) into
+  mac80211 sta->deflink.tx_stats.last_rate_info via sanitized rate-only
+  ieee80211_tx_status_ext(), and support 320 MHz in rtw89_hw_to_rate_info_bw().
 - Report per-STA TX airtime on both non-WFO PCIe RPQ completions (using
   link-aware STA lookup) and WFO TX completions (with zero-addr check, macid
   RCU lookup, and AP_VLAN fallback to avoid per-STA AQL leaks), explicitly
@@ -39,11 +39,10 @@ coexistence with RTL9617C WFO:
   wakeups for all non-WFO stop/wake callers.
 
 diff --git a/drivers/net/wireless/realtek/rtw89/core.c b/drivers/net/wireless/realtek/rtw89/core.c
-diff --git a/drivers/net/wireless/realtek/rtw89/core.c b/drivers/net/wireless/realtek/rtw89/core.c
-index 7cec383..7ae0f0b 100644
+index eac4ab5..d4d268d 100644
 --- a/drivers/net/wireless/realtek/rtw89/core.c
 +++ b/drivers/net/wireless/realtek/rtw89/core.c
-@@ -4099,15 +4099,260 @@ static bool rtw89_core_skb_pn_valid(struct rtw89_dev *rtwdev,
+@@ -4105,15 +4105,260 @@ static bool rtw89_core_skb_pn_valid(struct rtw89_dev *rtwdev,
  	return true;
  }
  
@@ -305,7 +304,7 @@ index 7cec383..7ae0f0b 100644
  
  	/* In low power mode or under WFO, napi isn't scheduled or isn't ours.
  	 * Receive it to netif without touching PCIe NAPI GRO/budget state.
-@@ -4116,6 +4361,14 @@ static void rtw89_core_rx_to_mac80211(struct rtw89_dev *rtwdev,
+@@ -4122,6 +4367,14 @@ static void rtw89_core_rx_to_mac80211(struct rtw89_dev *rtwdev,
  		napi = NULL;
  
  	rtw89_core_hw_to_sband_rate(rx_status);
@@ -320,7 +319,7 @@ index 7cec383..7ae0f0b 100644
  	rtw89_core_rx_stats(rtwdev, phy_ppdu, desc_info, skb_ppdu);
  	rtw89_core_update_rx_status_by_ppdu(rtwdev, rx_status, phy_ppdu);
  	rtw89_core_update_radiotap(rtwdev, desc_info, skb_ppdu, rx_status, phy_ppdu);
-@@ -4138,6 +4391,7 @@ static void rtw89_core_rx_pending_skb(struct rtw89_dev *rtwdev,
+@@ -4144,6 +4397,7 @@ static void rtw89_core_rx_pending_skb(struct rtw89_dev *rtwdev,
  {
  	u8 band = desc_info->bb_sel ? RTW89_PHY_1 : RTW89_PHY_0;
  	int curr = rtwdev->ppdu_sts.curr_rx_ppdu_cnt[band];
@@ -328,7 +327,7 @@ index 7cec383..7ae0f0b 100644
  	struct sk_buff *skb_ppdu = NULL, *tmp;
  	struct ieee80211_rx_status *rx_status;
  
-@@ -4150,8 +4404,10 @@ static void rtw89_core_rx_pending_skb(struct rtw89_dev *rtwdev,
+@@ -4156,8 +4410,10 @@ static void rtw89_core_rx_pending_skb(struct rtw89_dev *rtwdev,
  		if (rtw89_core_rx_ppdu_match(rtwdev, desc_info, rx_status))
  			rtw89_chip_query_ppdu(rtwdev, phy_ppdu, rx_status);
  		rtw89_correct_cck_chan(rtwdev, rx_status);
@@ -340,7 +339,7 @@ index 7cec383..7ae0f0b 100644
  }
  
  static void rtw89_core_rx_process_ppdu_sts(struct rtw89_dev *rtwdev,
-@@ -4580,14 +4836,17 @@ static void rtw89_core_flush_ppdu_rx_queue(struct rtw89_dev *rtwdev,
+@@ -4586,14 +4842,17 @@ static void rtw89_core_flush_ppdu_rx_queue(struct rtw89_dev *rtwdev,
  {
  	struct rtw89_ppdu_sts_info *ppdu_sts = &rtwdev->ppdu_sts;
  	u8 band = desc_info->bb_sel ? RTW89_PHY_1 : RTW89_PHY_0;
@@ -359,7 +358,7 @@ index 7cec383..7ae0f0b 100644
  }
  
  static
-@@ -4658,7 +4917,8 @@ void rtw89_core_rx(struct rtw89_dev *rtwdev,
+@@ -4664,7 +4923,8 @@ void rtw89_core_rx(struct rtw89_dev *rtwdev,
  	      desc_info->frame_type == RTW89_RX_TYPE_DATA))
  		skb_queue_tail(&ppdu_sts->rx_queue[band], skb);
  	else
@@ -369,7 +368,7 @@ index 7cec383..7ae0f0b 100644
  }
  EXPORT_SYMBOL(rtw89_core_rx);
  
-@@ -4859,16 +5119,20 @@ void rtw89_core_txq_push_one(struct rtw89_dev *rtwdev,
+@@ -4865,16 +5125,20 @@ void rtw89_core_txq_push_one(struct rtw89_dev *rtwdev,
  	}
  }
  
@@ -395,7 +394,7 @@ index 7cec383..7ae0f0b 100644
  	int ret;
  
  	rcu_read_lock();
-@@ -4885,9 +5149,11 @@ static void rtw89_core_txq_push(struct rtw89_dev *rtwdev,
+@@ -4891,9 +5155,11 @@ static void rtw89_core_txq_push(struct rtw89_dev *rtwdev,
  			ieee80211_free_txskb(rtwdev->hw, skb);
  			break;
  		}
@@ -407,7 +406,7 @@ index 7cec383..7ae0f0b 100644
  }
  
  u32 rtw89_check_and_reclaim_tx_resource(struct rtw89_dev *rtwdev, u8 tid)
-@@ -4900,18 +5166,31 @@ u32 rtw89_check_and_reclaim_tx_resource(struct rtw89_dev *rtwdev, u8 tid)
+@@ -4906,18 +5172,31 @@ u32 rtw89_check_and_reclaim_tx_resource(struct rtw89_dev *rtwdev, u8 tid)
  	return rtw89_hci_check_and_reclaim_tx_resource(rtwdev, ch_dma);
  }
  
@@ -440,7 +439,7 @@ index 7cec383..7ae0f0b 100644
  	rtwsta_link = rtw89_get_designated_link(rtwsta);
  	if (unlikely(!rtwsta_link)) {
  		rtw89_err(rtwdev, "agg wait: find no designated link\n");
-@@ -4921,19 +5200,28 @@ static bool rtw89_core_txq_agg_wait(struct rtw89_dev *rtwdev,
+@@ -4927,19 +5206,28 @@ static bool rtw89_core_txq_agg_wait(struct rtw89_dev *rtwdev,
  	if (rtwsta_link->max_agg_wait <= 0)
  		return false;
  
@@ -473,7 +472,7 @@ index 7cec383..7ae0f0b 100644
  		rtwtxq->wait_cnt++;
  		return true;
  	}
-@@ -4942,45 +5230,110 @@ static bool rtw89_core_txq_agg_wait(struct rtw89_dev *rtwdev,
+@@ -4948,45 +5236,110 @@ static bool rtw89_core_txq_agg_wait(struct rtw89_dev *rtwdev,
  	return false;
  }
  
@@ -595,7 +594,7 @@ index 7cec383..7ae0f0b 100644
  }
  
  static void rtw89_ips_work(struct wiphy *wiphy, struct wiphy_work *work)
-@@ -4996,27 +5349,72 @@ static void rtw89_ips_work(struct wiphy *wiphy, struct wiphy_work *work)
+@@ -5002,27 +5355,72 @@ static void rtw89_ips_work(struct wiphy *wiphy, struct wiphy_work *work)
  static void rtw89_core_txq_work(struct work_struct *w)
  {
  	struct rtw89_dev *rtwdev = container_of(w, struct rtw89_dev, txq_work);
@@ -678,7 +677,7 @@ index 7cec383..7ae0f0b 100644
  }
  
  static void rtw89_forbid_ba_work(struct work_struct *w)
-@@ -6823,8 +7221,10 @@ void rtw89_core_stop(struct rtw89_dev *rtwdev)
+@@ -6829,8 +7227,10 @@ void rtw89_core_stop(struct rtw89_dev *rtwdev)
  	wiphy_work_cancel(wiphy, &btc->dhcp_notify_work);
  	wiphy_work_cancel(wiphy, &btc->icmp_notify_work);
  	cancel_work_sync(&rtwdev->txq_work);
@@ -690,7 +689,7 @@ index 7cec383..7ae0f0b 100644
  	wiphy_delayed_work_cancel(wiphy, &rtwdev->tx_wait_work);
  	wiphy_delayed_work_cancel(wiphy, &rtwdev->track_work);
  	wiphy_delayed_work_cancel(wiphy, &rtwdev->track_ps_work);
-@@ -7069,7 +7469,8 @@ int rtw89_core_init(struct rtw89_dev *rtwdev)
+@@ -7075,7 +7475,8 @@ int rtw89_core_init(struct rtw89_dev *rtwdev)
  	INIT_LIST_HEAD(&rtwdev->tx_waits);
  	INIT_WORK(&rtwdev->ba_work, rtw89_core_ba_work);
  	INIT_WORK(&rtwdev->txq_work, rtw89_core_txq_work);
@@ -700,7 +699,7 @@ index 7cec383..7ae0f0b 100644
  	wiphy_delayed_work_init(&rtwdev->track_work, rtw89_track_work);
  	wiphy_delayed_work_init(&rtwdev->track_ps_work, rtw89_track_ps_work);
  	wiphy_delayed_work_init(&rtwdev->chanctx_work, rtw89_chanctx_work);
-@@ -7144,6 +7545,7 @@ void rtw89_core_deinit(struct rtw89_dev *rtwdev)
+@@ -7150,6 +7551,7 @@ void rtw89_core_deinit(struct rtw89_dev *rtwdev)
  	rtw89_unload_firmware(rtwdev);
  	__rtw89_fw_free_all_early_h2c(rtwdev);
  
@@ -708,7 +707,7 @@ index 7cec383..7ae0f0b 100644
  	destroy_workqueue(rtwdev->txq_wq);
  }
  EXPORT_SYMBOL(rtw89_core_deinit);
-@@ -7654,6 +8056,11 @@ static int rtw89_core_register_hw(struct rtw89_dev *rtwdev)
+@@ -7660,6 +8062,11 @@ static int rtw89_core_register_hw(struct rtw89_dev *rtwdev)
  	wiphy_ext_feature_set(hw->wiphy, NL80211_EXT_FEATURE_CAN_REPLACE_PTK0);
  	wiphy_ext_feature_set(hw->wiphy, NL80211_EXT_FEATURE_SCAN_RANDOM_SN);
  	wiphy_ext_feature_set(hw->wiphy, NL80211_EXT_FEATURE_SET_SCAN_DWELL);
@@ -774,7 +773,7 @@ index da2e7f3..c7f7e30 100644
  			     struct rtw89_rx_desc_info *desc_info,
  			     u8 *data, u32 data_offset);
 diff --git a/drivers/net/wireless/realtek/rtw89/mac80211.c b/drivers/net/wireless/realtek/rtw89/mac80211.c
-index 2e51505..0ec4d53 100644
+index 5cc0f25..77fd7c7 100644
 --- a/drivers/net/wireless/realtek/rtw89/mac80211.c
 +++ b/drivers/net/wireless/realtek/rtw89/mac80211.c
 @@ -60,7 +60,8 @@ static void rtw89_ops_wake_tx_queue(struct ieee80211_hw *hw,
@@ -787,7 +786,7 @@ index 2e51505..0ec4d53 100644
  }
  
  static int rtw89_ops_start(struct ieee80211_hw *hw)
-@@ -575,6 +576,61 @@ err:
+@@ -575,6 +576,118 @@ err:
  	return ret;
  }
  
@@ -800,14 +799,18 @@ index 2e51505..0ec4d53 100644
 +	const struct cfg80211_chan_def *chandef;
 +	struct ieee80211_supported_band *sband;
 +	struct ieee80211_bss_conf *bss_conf;
++	struct ieee80211_link_sta *link_sta;
 +	struct ieee80211_rate_status rate_status = {};
 +	struct ieee80211_tx_status tx_status = {
 +		.sta = sta,
 +		.rates = &rate_status,
 +		.n_rates = 1,
 +	};
-+	u32 basic_rates = 0;
-+	unsigned int idx = 0;
++	enum nl80211_band band;
++	u32 basic_rates = 0, supp_rates = 0;
++	bool is_ht_plus = false;
++	u16 target_bitrate = 0, best_bitrate = 0;
++	unsigned int i;
 +
 +	if (!wiphy_ext_feature_isset(rtwdev->hw->wiphy,
 +				     NL80211_EXT_FEATURE_AQL))
@@ -822,7 +825,8 @@ index 2e51505..0ec4d53 100644
 +	if (!chandef || !chandef->chan)
 +		return;
 +
-+	sband = rtwdev->hw->wiphy->bands[chandef->chan->band];
++	band = chandef->chan->band;
++	sband = rtwdev->hw->wiphy->bands[band];
 +	if (!sband || !sband->n_bitrates)
 +		return;
 +
@@ -830,16 +834,68 @@ index 2e51505..0ec4d53 100644
 +	bss_conf = rtw89_vif_rcu_dereference_link(rtwvif_link, false);
 +	if (bss_conf)
 +		basic_rates = bss_conf->basic_rates;
++	link_sta = rtw89_sta_rcu_dereference_link(rtwsta_link, false);
++	if (link_sta) {
++		supp_rates = link_sta->supp_rates[band];
++		is_ht_plus = link_sta->he_cap.has_he ||
++			     link_sta->vht_cap.vht_supported ||
++			     link_sta->ht_cap.ht_supported;
++	}
 +	rcu_read_unlock();
 +
-+	if (basic_rates) {
-+		unsigned int first = __ffs(basic_rates);
++	/* Seed a capability-based initial rate so AQL does not stall new
++	 * 2.4 GHz STAs at 1 Mbps CCK (~12.2 ms/pkt) until the first RA report.
++	 */
++	if (is_ht_plus)
++		target_bitrate = 360;
++	else if (band != NL80211_BAND_2GHZ || (supp_rates & ~0x0fU))
++		target_bitrate = 240;
 +
-+		if (first < sband->n_bitrates)
-+			idx = first;
++	if (target_bitrate) {
++		for (i = 0; i < sband->n_bitrates; i++) {
++			u16 br = sband->bitrates[i].bitrate;
++
++			if (band == NL80211_BAND_2GHZ && i < 4)
++				continue;
++			if (supp_rates && !(supp_rates & BIT(i)))
++				continue;
++			if (br <= target_bitrate && br > best_bitrate)
++				best_bitrate = br;
++		}
++		if (!best_bitrate) {
++			for (i = 0; i < sband->n_bitrates; i++) {
++				u16 br = sband->bitrates[i].bitrate;
++
++				if (band == NL80211_BAND_2GHZ && i < 4)
++					continue;
++				if (br <= target_bitrate && br > best_bitrate)
++					best_bitrate = br;
++			}
++		}
++	} else {
++		u32 cck_mask = (supp_rates ?: basic_rates) & 0x0fU;
++
++		for (i = 0; i < sband->n_bitrates && i < 4; i++) {
++			if (cck_mask && !(cck_mask & BIT(i)))
++				continue;
++			if (sband->bitrates[i].bitrate > best_bitrate)
++				best_bitrate = sband->bitrates[i].bitrate;
++		}
 +	}
 +
-+	rate_status.rate_idx.legacy = sband->bitrates[idx].bitrate;
++	if (!best_bitrate) {
++		unsigned int idx = 0;
++
++		if (basic_rates) {
++			unsigned int first = __ffs(basic_rates);
++
++			if (first < sband->n_bitrates)
++				idx = first;
++		}
++		best_bitrate = sband->bitrates[idx].bitrate;
++	}
++
++	rate_status.rate_idx.legacy = best_bitrate;
 +	rate_status.rate_idx.bw = RATE_INFO_BW_20;
 +	rate_status.try_count = 1;
 +
@@ -849,7 +905,7 @@ index 2e51505..0ec4d53 100644
  static int __rtw89_ops_sta_assoc(struct rtw89_dev *rtwdev,
  				 struct ieee80211_vif *vif,
  				 struct ieee80211_sta *sta,
-@@ -598,6 +654,8 @@ static int __rtw89_ops_sta_assoc(struct rtw89_dev *rtwdev,
+@@ -598,6 +711,8 @@ static int __rtw89_ops_sta_assoc(struct rtw89_dev *rtwdev,
  			return ret;
  	}
  
@@ -1005,10 +1061,10 @@ index c3f2d0d..b7c1250 100644
  
  struct rtw89_pci_rx_info {
 diff --git a/drivers/net/wireless/realtek/rtw89/phy.c b/drivers/net/wireless/realtek/rtw89/phy.c
-index 430a3a7..cddc545 100644
+index 7b55461..54e3320 100644
 --- a/drivers/net/wireless/realtek/rtw89/phy.c
 +++ b/drivers/net/wireless/realtek/rtw89/phy.c
-@@ -3496,6 +3496,80 @@ struct rtw89_phy_iter_ra_data {
+@@ -3509,6 +3509,80 @@ struct rtw89_phy_iter_ra_data {
  	struct sk_buff *c2h;
  };
  
@@ -1089,7 +1145,7 @@ index 430a3a7..cddc545 100644
  static void __rtw89_phy_c2h_ra_rpt_iter(struct rtw89_sta_link *rtwsta_link,
  					struct ieee80211_link_sta *link_sta,
  					struct rtw89_phy_iter_ra_data *ra_data,
-@@ -3617,6 +3691,26 @@ static void __rtw89_phy_c2h_ra_rpt_iter(struct rtw89_sta_link *rtwsta_link,
+@@ -3632,6 +3706,26 @@ static void __rtw89_phy_c2h_ra_rpt_iter(struct rtw89_sta_link *rtwsta_link,
  	}
  
  	rtwsta_link->max_agg_wait = link_sta->agg.max_rc_amsdu_len / 1500 - 1;
@@ -1131,18 +1187,10 @@ index 26a8888..0012acb 100644
  		wiphy_lock(wiphy);
  		drv_trx_reset(ser);
 diff --git a/drivers/net/wireless/realtek/rtw89/wfo.c b/drivers/net/wireless/realtek/rtw89/wfo.c
-index b409012..aaa73fd 100644
+index 2e3c540..c4d6960 100644
 --- a/drivers/net/wireless/realtek/rtw89/wfo.c
 +++ b/drivers/net/wireless/realtek/rtw89/wfo.c
-@@ -3,6 +3,7 @@
-  * Minimal-invasive runtime registration interface and mac80211/rtw89 ABI
-  * adapter for standalone RTL9617C Packet Engine WFO module (rtl9617c-wfo).
-  */
-+#include <linux/bitmap.h>
- #include <linux/debugfs.h>
- #include <linux/etherdevice.h>
- #include <linux/interrupt.h>
-@@ -37,6 +38,7 @@ struct rtw89_wfo {
+@@ -40,6 +40,7 @@ struct rtw89_wfo {
  	const struct rtl9617c_wfo_backend_ops __rcu *ops;
  	void *wfo_ctx;
  	bool attached;
@@ -1150,7 +1198,7 @@ index b409012..aaa73fd 100644
  	bool detaching;
  	bool tx_active;
  	bool rx_owned;
-@@ -64,19 +66,146 @@ struct rtw89_wfo {
+@@ -67,6 +68,17 @@ struct rtw89_wfo {
  	u16 peer_hw_rate[RTL9617C_WFO_MAX_MACIDS];
  	bool peer_rate_valid[RTL9617C_WFO_MAX_MACIDS];
  	bool peer_rate_eht[RTL9617C_WFO_MAX_MACIDS];
@@ -1167,6 +1215,9 @@ index b409012..aaa73fd 100644
 +					[BITS_TO_LONGS(RTL9617C_WFO_MAX_MACIDS)];
  	u32 edca_be_val;
  	bool edca_be_valid;
+ 	unsigned int csa_pause_cnt;
+@@ -74,15 +86,131 @@ struct rtw89_wfo {
+ 	DECLARE_BITMAP(csa_blocked_vifs, RTL9617C_WFO_MAX_MACIDS);
  };
  
 +static void rtw89_wfo_reset_aql_state(struct rtw89_wfo *wfo)
@@ -1299,7 +1350,7 @@ index b409012..aaa73fd 100644
  }
  
  static void rtw89_wfo_clear_dropped_eosp(struct rtw89_dev *rtwdev,
-@@ -471,6 +600,126 @@ static void rtw89_wfo_host_wake_queues(void *host_ctx)
+@@ -496,6 +624,126 @@ static void rtw89_wfo_host_wake_queues(void *host_ctx)
  	ieee80211_wake_queues(wfo->rtwdev->hw);
  }
  
@@ -1426,7 +1477,7 @@ index b409012..aaa73fd 100644
  static void rtw89_wfo_host_drain_txqs(void *host_ctx, bool flush_tail,
  				      u32 tail_bytes,
  				      rtl9617c_wfo_txq_hold_fn hold_fn,
-@@ -479,54 +728,101 @@ static void rtw89_wfo_host_drain_txqs(void *host_ctx, bool flush_tail,
+@@ -504,54 +752,101 @@ static void rtw89_wfo_host_drain_txqs(void *host_ctx, bool flush_tail,
  	struct rtw89_wfo *wfo = host_ctx;
  	struct rtw89_dev *rtwdev = wfo->rtwdev;
  	struct ieee80211_hw *hw = rtwdev->hw;
@@ -1543,7 +1594,7 @@ index b409012..aaa73fd 100644
  				rtw89_core_txq_push_one(rtwdev, queue, skb);
  				if (keep_tail && !--keep) {
  					unsigned long df = 0, db = 0;
-@@ -537,21 +833,109 @@ static void rtw89_wfo_host_drain_txqs(void *host_ctx, bool flush_tail,
+@@ -562,21 +857,109 @@ static void rtw89_wfo_host_drain_txqs(void *host_ctx, bool flush_tail,
  					} else if (df == 1 && db >= tail_bytes) {
  						keep = 1;
  					} else {
@@ -1657,7 +1708,7 @@ index b409012..aaa73fd 100644
  }
  
  static void rtw89_wfo_host_complete_tx(void *host_ctx, struct sk_buff *skb,
-@@ -566,6 +950,9 @@ static void rtw89_wfo_host_complete_tx(void *host_ctx, struct sk_buff *skb,
+@@ -591,6 +974,9 @@ static void rtw89_wfo_host_complete_tx(void *host_ctx, struct sk_buff *skb,
  	struct ieee80211_tx_info *info;
  	struct ieee80211_tx_status st;
  	const u8 *addr;
@@ -1667,7 +1718,7 @@ index b409012..aaa73fd 100644
  	u8 rtw_status = polluted ? RTW89_TX_MACID_DROP : tx_status;
  
  	if (restore_seq)
-@@ -575,9 +962,22 @@ static void rtw89_wfo_host_complete_tx(void *host_ctx, struct sk_buff *skb,
+@@ -600,9 +986,22 @@ static void rtw89_wfo_host_complete_tx(void *host_ctx, struct sk_buff *skb,
  		return;
  
  	info = IEEE80211_SKB_CB(skb);
@@ -1692,7 +1743,7 @@ index b409012..aaa73fd 100644
  	if (!tx_status && !polluted)
  		info->flags |= (info->flags & IEEE80211_TX_CTL_NO_ACK) ?
  			IEEE80211_TX_STAT_NOACK_TRANSMITTED :
-@@ -596,28 +996,75 @@ static void rtw89_wfo_host_complete_tx(void *host_ctx, struct sk_buff *skb,
+@@ -621,28 +1020,75 @@ static void rtw89_wfo_host_complete_tx(void *host_ctx, struct sk_buff *skb,
  		.free_list = free_list,
  	};
  	addr = peer_addr;
@@ -1774,7 +1825,7 @@ index b409012..aaa73fd 100644
  }
  
  static int rtw89_wfo_host_deliver_rx(void *host_ctx, const u8 *buf,
-@@ -704,6 +1151,71 @@ static bool rtw89_wfo_host_rx_shortcut_snapshot(void *host_ctx,
+@@ -771,6 +1217,71 @@ static bool rtw89_wfo_host_rx_shortcut_snapshot(void *host_ctx,
  	return ok;
  }
  
@@ -1846,7 +1897,7 @@ index b409012..aaa73fd 100644
  static void rtw89_wfo_host_rx_shortcut_sync(void *host_ctx,
  					    const u8 *sta_addr,
  					    const u8 *bssid,
-@@ -727,6 +1239,28 @@ static void rtw89_wfo_host_rx_shortcut_sync(void *host_ctx,
+@@ -794,6 +1305,28 @@ static void rtw89_wfo_host_rx_shortcut_sync(void *host_ctx,
  		ieee80211_rx_shortcut_sync(sta, key, tid, sn, pn,
  					   min_t(u32, frames, 2048));
  		ieee80211_rx_shortcut_account(sta, tid, frames, msdus, bytes);
@@ -1875,7 +1926,7 @@ index b409012..aaa73fd 100644
  		if (tid < IEEE80211_NUM_TIDS) {
  			struct rtw89_sta *rtwsta = sta_to_rtwsta(sta);
  			struct rtw89_tid_stats *ts = &rtwsta->tid_rx_stats[tid];
-@@ -744,21 +1278,6 @@ static void rtw89_wfo_host_rx_shortcut_sync(void *host_ctx,
+@@ -811,21 +1344,6 @@ static void rtw89_wfo_host_rx_shortcut_sync(void *host_ctx,
  	local_bh_enable();
  }
  
@@ -1897,7 +1948,7 @@ index b409012..aaa73fd 100644
  static void rtw89_wfo_host_rx_shortcut_rate(void *host_ctx,
  					    const u8 *sta_addr,
  					    const u8 *bssid,
-@@ -766,50 +1285,18 @@ static void rtw89_wfo_host_rx_shortcut_rate(void *host_ctx,
+@@ -833,50 +1351,18 @@ static void rtw89_wfo_host_rx_shortcut_rate(void *host_ctx,
  {
  	struct rtw89_wfo *wfo = host_ctx;
  	struct rtw89_dev *rtwdev = wfo->rtwdev;
@@ -1955,23 +2006,23 @@ index b409012..aaa73fd 100644
  
  	local_bh_disable();
  	rcu_read_lock();
-@@ -1286,6 +1773,7 @@ static void rtw89_wfo_unbind_locked(struct rtw89_wfo *wfo)
- 	WRITE_ONCE(wfo->tx_active, false);
+@@ -1579,6 +2065,7 @@ static void rtw89_wfo_unbind_locked(struct rtw89_wfo *wfo)
  	WRITE_ONCE(wfo->rx_owned, false);
  	WRITE_ONCE(wfo->attached, false);
+ 	rtw89_wfo_reset_csa_state_locked(wfo);
 +	rtw89_wfo_reset_aql_state(wfo);
  	rcu_assign_pointer(wfo->ops, NULL);
  	wfo->wfo_ctx = NULL;
  	mutex_unlock(&wfo->ctrl_mutex);
-@@ -1494,6 +1982,7 @@ int rtl9617c_wfo_recover_backend(const struct rtl9617c_wfo_backend_ops *ops,
- 		WRITE_ONCE(wfo->tx_active, false);
+@@ -1792,6 +2279,7 @@ int rtl9617c_wfo_recover_backend(const struct rtl9617c_wfo_backend_ops *ops,
  		WRITE_ONCE(wfo->rx_owned, false);
  		WRITE_ONCE(wfo->attached, false);
+ 		wfo->csa_paused = false;
 +		rtw89_wfo_reset_aql_state(wfo);
  		if (attached && wfo->wfo_ctx && ops->quiesce_for_reset)
  			ops->quiesce_for_reset(wfo->wfo_ctx);
  		mutex_unlock(&wfo->ctrl_mutex);
-@@ -1531,9 +2020,20 @@ int rtl9617c_wfo_recover_backend(const struct rtl9617c_wfo_backend_ops *ops,
+@@ -1829,11 +2317,21 @@ int rtl9617c_wfo_recover_backend(const struct rtl9617c_wfo_backend_ops *ops,
  			running = test_bit(RTW89_FLAG_RUNNING, rtwdev->flags) &&
  				  !test_bit(RTW89_FLAG_SER_HANDLING, rtwdev->flags);
  			if (wfo->wfo_ctx && running) {
@@ -1984,24 +2035,24 @@ index b409012..aaa73fd 100644
 +				rtw89_wfo_quiesce_host_txq(rtwdev);
 +				rtw89_wfo_reset_aql_state(wfo);
  				err = ops->attach(wfo->wfo_ctx);
--				if (!err)
-+				if (!err) {
+ 				if (!err) {
 +					rtw89_wfo_quiesce_host_txq(rtwdev);
+ 					rtw89_wfo_update_csa_pause_locked(wfo);
  					wfo->recover_reattached = true;
-+				}
+ 				}
 +				WRITE_ONCE(wfo->attaching, false);
  			}
  			mutex_unlock(&wfo->ctrl_mutex);
  			wiphy_unlock(rtwdev->hw->wiphy);
-@@ -1566,6 +2066,7 @@ int rtl9617c_wfo_recover_backend(const struct rtl9617c_wfo_backend_ops *ops,
- 					WRITE_ONCE(wfo->tx_active, false);
+@@ -1867,6 +2365,7 @@ int rtl9617c_wfo_recover_backend(const struct rtl9617c_wfo_backend_ops *ops,
  					WRITE_ONCE(wfo->rx_owned, false);
  					WRITE_ONCE(wfo->attached, false);
+ 					wfo->csa_paused = false;
 +					rtw89_wfo_reset_aql_state(wfo);
  					if (wfo->wfo_ctx && ops->quiesce_for_reset)
  						ops->quiesce_for_reset(wfo->wfo_ctx);
  				}
-@@ -1621,8 +2122,11 @@ int rtl9617c_wfo_recover_backend(const struct rtl9617c_wfo_backend_ops *ops,
+@@ -1922,8 +2421,11 @@ int rtl9617c_wfo_recover_backend(const struct rtl9617c_wfo_backend_ops *ops,
  				if (was_quiesced) {
  					if (wfo->recover_reattached) {
  						ieee80211_wake_queues(rtwdev->hw);
@@ -2015,7 +2066,7 @@ index b409012..aaa73fd 100644
  					} else if (!test_bit(RTW89_FLAG_SER_HANDLING,
  							     rtwdev->flags)) {
  						ieee80211_wake_queues(rtwdev->hw);
-@@ -1753,11 +2257,35 @@ int rtw89_wfo_attach(struct rtw89_dev *rtwdev)
+@@ -2054,13 +2556,36 @@ int rtw89_wfo_attach(struct rtw89_dev *rtwdev)
  	ops = rcu_dereference_protected(wfo->ops,
  					lockdep_is_held(&wfo->ctrl_mutex));
  	if (ops && wfo->wfo_ctx && !READ_ONCE(wfo->attached)) {
@@ -2030,10 +2081,12 @@ index b409012..aaa73fd 100644
 +		rtw89_wfo_quiesce_host_txq(rtwdev);
 +		rtw89_wfo_reset_aql_state(wfo);
  		ret = ops->attach(wfo->wfo_ctx);
--		if (!ret && READ_ONCE(wfo->recovery_quiesced)) {
--			WRITE_ONCE(wfo->recovery_quiesced, false);
+-		if (!ret)
 +		if (!ret) {
 +			rtw89_wfo_quiesce_host_txq(rtwdev);
+ 			rtw89_wfo_update_csa_pause_locked(wfo);
+-		if (!ret && READ_ONCE(wfo->recovery_quiesced)) {
+-			WRITE_ONCE(wfo->recovery_quiesced, false);
 +			WRITE_ONCE(wfo->attaching, false);
 +			if (stop_queues || READ_ONCE(wfo->recovery_quiesced)) {
 +				WRITE_ONCE(wfo->recovery_quiesced, false);
@@ -2054,30 +2107,32 @@ index b409012..aaa73fd 100644
  		}
  	}
  	mutex_unlock(&wfo->ctrl_mutex);
-@@ -1791,6 +2319,7 @@ void rtw89_wfo_detach(struct rtw89_dev *rtwdev)
- 		WRITE_ONCE(wfo->tx_active, false);
+@@ -2095,6 +2620,7 @@ void rtw89_wfo_detach(struct rtw89_dev *rtwdev)
  		WRITE_ONCE(wfo->rx_owned, false);
  		WRITE_ONCE(wfo->attached, false);
+ 		rtw89_wfo_reset_csa_state_locked(wfo);
 +		rtw89_wfo_reset_aql_state(wfo);
  		WRITE_ONCE(wfo->recovery_quiesced, false);
  		synchronize_rcu();
  		ops->detach(wfo->wfo_ctx, false);
-@@ -1840,8 +2369,13 @@ bool rtw89_wfo_ser_complete(struct rtw89_dev *rtwdev)
+@@ -2144,9 +2670,15 @@ bool rtw89_wfo_ser_complete(struct rtw89_dev *rtwdev)
  				lockdep_is_held(&wfo->ctrl_mutex));
  			if (ops && wfo->wfo_ctx && !READ_ONCE(wfo->attached)) {
  				ieee80211_stop_queues(rtwdev->hw);
 +				WRITE_ONCE(wfo->attaching, true);
 +				smp_mb();
  				rtw89_wfo_quiesce_host_txq(rtwdev);
--				ops->attach(wfo->wfo_ctx);
+-				if (!ops->attach(wfo->wfo_ctx))
 +				rtw89_wfo_reset_aql_state(wfo);
-+				if (!ops->attach(wfo->wfo_ctx))
++				if (!ops->attach(wfo->wfo_ctx)) {
 +					rtw89_wfo_quiesce_host_txq(rtwdev);
+ 					rtw89_wfo_update_csa_pause_locked(wfo);
++				}
 +				WRITE_ONCE(wfo->attaching, false);
  			}
  		}
  		wake_queues = true;
-@@ -1850,8 +2384,12 @@ bool rtw89_wfo_ser_complete(struct rtw89_dev *rtwdev)
+@@ -2155,8 +2687,12 @@ bool rtw89_wfo_ser_complete(struct rtw89_dev *rtwdev)
  	mutex_unlock(&wfo->ctrl_mutex);
  	if (wake_queues) {
  		ieee80211_wake_queues(rtwdev->hw);
@@ -2092,7 +2147,7 @@ index b409012..aaa73fd 100644
  	}
  	wiphy_unlock(rtwdev->hw->wiphy);
  	return true;
-@@ -1865,6 +2403,18 @@ bool rtw89_wfo_active(struct rtw89_dev *rtwdev)
+@@ -2170,6 +2706,18 @@ bool rtw89_wfo_active(struct rtw89_dev *rtwdev)
  }
  EXPORT_SYMBOL_GPL(rtw89_wfo_active);
  
@@ -2111,7 +2166,7 @@ index b409012..aaa73fd 100644
  bool rtw89_wfo_rx_owned(struct rtw89_dev *rtwdev)
  {
  	struct rtw89_wfo *wfo = READ_ONCE(rtwdev->wfo);
-@@ -1894,6 +2444,12 @@ bool rtw89_wfo_wake_tx_queue(struct rtw89_dev *rtwdev,
+@@ -2199,6 +2747,12 @@ bool rtw89_wfo_wake_tx_queue(struct rtw89_dev *rtwdev,
  
  	macid = txq->sta ?
  		rtw89_sta_get_main_macid(sta_to_rtwsta(txq->sta)) : 0;
@@ -2124,7 +2179,7 @@ index b409012..aaa73fd 100644
  	is_ap = txq->vif && txq->vif->type == NL80211_IFTYPE_AP;
  	if (!txq->tid && txq->ac == IEEE80211_AC_BE && is_ap &&
  	    macid && macid < RTL9617C_WFO_MAX_MACIDS)
-@@ -2307,6 +2863,9 @@ static void rtw89_wfo_clear_peer_state_locked(struct rtw89_wfo *wfo,
+@@ -2613,6 +3167,9 @@ static void rtw89_wfo_clear_peer_state_locked(struct rtw89_wfo *wfo,
  	WRITE_ONCE(wfo->peer_rate_valid[macid], false);
  	WRITE_ONCE(wfo->peer_hw_rate[macid], 0);
  	WRITE_ONCE(wfo->peer_rate_eht[macid], false);
@@ -2134,13 +2189,10 @@ index b409012..aaa73fd 100644
  }
  
  void rtw89_wfo_sta_add(struct rtw89_dev *rtwdev, struct ieee80211_vif *vif,
-@@ -2403,11 +2962,34 @@ void rtw89_wfo_maybe_attach(struct rtw89_dev *rtwdev,
+@@ -2709,13 +3266,35 @@ void rtw89_wfo_maybe_attach(struct rtw89_dev *rtwdev,
  	ops = rcu_dereference_protected(wfo->ops,
  					lockdep_is_held(&wfo->ctrl_mutex));
  	if (ops && wfo->wfo_ctx && !READ_ONCE(wfo->attached)) {
--		if (!ops->attach(wfo->wfo_ctx) &&
--		    READ_ONCE(wfo->recovery_quiesced)) {
--			WRITE_ONCE(wfo->recovery_quiesced, false);
 +		bool stop_queues = !READ_ONCE(wfo->recovery_quiesced) &&
 +				   !test_bit(RTW89_FLAG_SER_HANDLING,
 +					     rtwdev->flags);
@@ -2151,19 +2203,20 @@ index b409012..aaa73fd 100644
 +		smp_mb();
 +		rtw89_wfo_quiesce_host_txq(rtwdev);
 +		rtw89_wfo_reset_aql_state(wfo);
-+		if (!ops->attach(wfo->wfo_ctx)) {
+ 		if (!ops->attach(wfo->wfo_ctx)) {
 +			rtw89_wfo_quiesce_host_txq(rtwdev);
+ 			rtw89_wfo_update_csa_pause_locked(wfo);
+-			if (READ_ONCE(wfo->recovery_quiesced)) {
 +			WRITE_ONCE(wfo->attaching, false);
 +			if (stop_queues || READ_ONCE(wfo->recovery_quiesced)) {
-+				WRITE_ONCE(wfo->recovery_quiesced, false);
-+				smp_mb();
-+				ieee80211_wake_queues(rtwdev->hw);
-+			}
+ 				WRITE_ONCE(wfo->recovery_quiesced, false);
+ 				smp_mb();
+ 				ieee80211_wake_queues(rtwdev->hw);
+ 			}
 +			rtw89_wfo_kick_txq(wfo, 0);
 +		} else {
 +			WRITE_ONCE(wfo->attaching, false);
- 			smp_mb();
--			ieee80211_wake_queues(rtwdev->hw);
++			smp_mb();
 +			if (stop_queues) {
 +				ieee80211_wake_queues(rtwdev->hw);
 +				if (test_bit(RTW89_FLAG_RUNNING, rtwdev->flags))
@@ -2173,7 +2226,7 @@ index b409012..aaa73fd 100644
  		}
  	}
  	mutex_unlock(&wfo->ctrl_mutex);
-@@ -2460,6 +3042,8 @@ void rtw89_wfo_sta_notify(struct rtw89_dev *rtwdev, struct ieee80211_vif *vif,
+@@ -2768,6 +3347,8 @@ void rtw89_wfo_sta_notify(struct rtw89_dev *rtwdev, struct ieee80211_vif *vif,
  		return;
  
  	WRITE_ONCE(wfo->peer_asleep[macid], asleep);
@@ -2183,7 +2236,7 @@ index b409012..aaa73fd 100644
  		return;
  
 diff --git a/drivers/net/wireless/realtek/rtw89/wfo.h b/drivers/net/wireless/realtek/rtw89/wfo.h
-index ca55783..73fc3ad 100644
+index fea1e68..5c18fa9 100644
 --- a/drivers/net/wireless/realtek/rtw89/wfo.h
 +++ b/drivers/net/wireless/realtek/rtw89/wfo.h
 @@ -31,6 +31,7 @@ void rtw89_wfo_detach(struct rtw89_dev *rtwdev);
@@ -2194,7 +2247,7 @@ index ca55783..73fc3ad 100644
  bool rtw89_wfo_rx_owned(struct rtw89_dev *rtwdev);
  bool rtw89_wfo_wake_tx_queue(struct rtw89_dev *rtwdev,
  			   struct ieee80211_txq *txq);
-@@ -88,6 +89,7 @@ static inline void rtw89_wfo_detach(struct rtw89_dev *rtwdev) {}
+@@ -94,6 +95,7 @@ static inline void rtw89_wfo_detach(struct rtw89_dev *rtwdev) {}
  static inline bool rtw89_wfo_ser_start(struct rtw89_dev *rtwdev) { return false; }
  static inline bool rtw89_wfo_ser_complete(struct rtw89_dev *rtwdev) { return false; }
  static inline bool rtw89_wfo_active(struct rtw89_dev *rtwdev) { return false; }
