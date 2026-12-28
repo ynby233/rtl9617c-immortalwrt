@@ -13,12 +13,6 @@ import * as iface from 'wifi.iface';
 
 const PSK_HEX = /^[0-9a-fA-F]{64}$/;
 
-let hostapd_wnm;
-function hostapd_has_wnm() {
-	hostapd_wnm ??= !!(fs.access('/usr/sbin/hostapd', 'x') && !system('/usr/sbin/hostapd -vwnm'));
-	return hostapd_wnm;
-}
-
 function key_kind(key) {
 	const n = length(key);
 
@@ -189,11 +183,6 @@ function iface_setup(config) {
 	append('bssid', config.macaddr);
 	config.ssid2 = config.ssid;
 	config.wmm_enabled = 1;
-	set_default(config, 'uapsd_advertisement_enabled', 1);
-	if (hostapd_has_wnm())
-		set_default(config, 'bss_transition', true);
-	else
-		config.bss_transition = null;
 	append_string_vars(config, [ 'ssid2' ]);
 
 	/* vendor_elements is a single concatenated hex blob, not one per line */
@@ -292,12 +281,8 @@ function iface_auth_type(config, band, eht) {
 	if (config.own_ip_addr)
 		config.dynamic_own_ip_addr = null;
 
-	if (!config.wpa) {
+	if (!config.wpa)
 		config.wpa_disable_eapol_key_retries = null;
-		config.wpa_group_rekey = null;
-	} else {
-		set_default(config, 'wpa_group_rekey', 3600);
-	}
 
 	switch(config.auth_type) {
 	case 'none':
@@ -428,7 +413,6 @@ function iface_wps(config, band) {
 }
 
 function iface_rrm(config) {
-	set_default(config, 'ieee80211k', true);
 	set_default(config, 'rrm_neighbor_report', config.ieee80211k);
 	set_default(config, 'rrm_beacon_report', config.ieee80211k);
 
@@ -614,7 +598,7 @@ function default_group_mgmt_cipher(config) {
 	return 'AES-128-CMAC';
 }
 
-function iface_mfp(config, phy_features) {
+function iface_mfp(config) {
 	let override_mfp = config.rsn_override_mfp || config.rsn_override_mfp_2;
 
 	if ((!config.ieee80211w && !override_mfp) || config.wpa < 2) {
@@ -624,8 +608,7 @@ function iface_mfp(config, phy_features) {
 
 	config.group_mgmt_cipher = config.ieee80211w_mgmt_cipher ?? default_group_mgmt_cipher(config);
 
-	if (phy_features?.beacon_protection)
-		set_default(config, 'beacon_prot', 1);
+	set_default(config, 'beacon_prot', 1);
 
 	append_vars(config, [
 		'ieee80211w', 'group_mgmt_cipher', 'beacon_prot', 'ocv',
@@ -782,7 +765,7 @@ export function generate(interface, data, config, vlans, stas, phy_features) {
 
 	iface_roaming(config);
 
-	iface_mfp(config, phy_features);
+	iface_mfp(config);
 
 	iface_transition_disable(config);
 

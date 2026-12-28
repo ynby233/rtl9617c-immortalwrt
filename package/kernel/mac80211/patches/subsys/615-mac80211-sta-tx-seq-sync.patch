@@ -1,0 +1,42 @@
+--- a/include/net/mac80211.h
++++ b/include/net/mac80211.h
+@@ -7461,6 +7461,8 @@ void ieee80211_rx_shortcut_account(struct ieee80211_sta *sta, u8 tid,
+ void ieee80211_rx_shortcut_rate(struct ieee80211_sta *sta,
+ 				struct ieee80211_rx_status *status);
+ struct net_device *ieee80211_sta_get_netdev(struct ieee80211_sta *pubsta);
++u16 ieee80211_sta_get_tx_seq(struct ieee80211_sta *pubsta, u8 tid);
++void ieee80211_sta_set_tx_seq(struct ieee80211_sta *pubsta, u8 tid, u16 seq);
+ 
+ /**
+  * ieee80211_mark_rx_ba_filtered_frames - move RX BA window and mark filtered
+--- a/net/mac80211/tx.c
++++ b/net/mac80211/tx.c
+@@ -849,6 +849,28 @@ static __le16 ieee80211_tx_next_seq(struct sta_info *sta, int tid)
+ 
+ 	return ret;
+ }
++
++u16 ieee80211_sta_get_tx_seq(struct ieee80211_sta *pubsta, u8 tid)
++{
++	struct sta_info *sta;
++
++	if (!pubsta || tid >= IEEE80211_NUM_TIDS)
++		return 0;
++	sta = container_of(pubsta, struct sta_info, sta);
++	return READ_ONCE(sta->tid_seq[tid]) >> 4;
++}
++EXPORT_SYMBOL_GPL(ieee80211_sta_get_tx_seq);
++
++void ieee80211_sta_set_tx_seq(struct ieee80211_sta *pubsta, u8 tid, u16 seq)
++{
++	struct sta_info *sta;
++
++	if (!pubsta || tid >= IEEE80211_NUM_TIDS)
++		return;
++	sta = container_of(pubsta, struct sta_info, sta);
++	WRITE_ONCE(sta->tid_seq[tid], (seq & 0xfffU) << 4);
++}
++EXPORT_SYMBOL_GPL(ieee80211_sta_set_tx_seq);
+ 
+ static ieee80211_tx_result debug_noinline
+ ieee80211_tx_h_sequence(struct ieee80211_tx_data *tx)

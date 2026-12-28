@@ -12,7 +12,6 @@ import * as ap from 'wifi.ap';
 import * as fs from 'fs';
 
 const NL80211_EXT_FEATURE_ENABLE_FTM_RESPONDER = 32;
-const NL80211_EXT_FEATURE_BEACON_PROTECTION = 41;
 const NL80211_EXT_FEATURE_RADAR_BACKGROUND = 60;
 
 let phy_features = {};
@@ -152,14 +151,9 @@ function device_htmode_append(config) {
 		}
 		if (config.htmode in [ 'HT40', 'HT40+', 'HT40-', 'VHT40', 'VHT80', 'VHT160', 'HE40', 'HE80', 'HE160', 'EHT40', 'EHT80', 'EHT160' ]) {
 			config.ieee80211n = 1;
-			if (!config.channel) {
-				if (config.htmode in [ 'HT40+', 'HT40-' ])
-					config.ht_capab = '[' + config.htmode + ']';
-				else if (config.band == '2g')
-					config.ht_capab = '[HT40+][HT40-]';
-				else
-					config.ht_capab = '[HT40+]';
-			} else
+			if (!config.channel)
+				config.ht_capab = '[HT40+]';
+			else
 				switch (config.hw_mode) {
 				case 'a':
 					switch (((config.channel / 4) + config.channel_offset) % 2) {
@@ -507,7 +501,6 @@ function device_capabilities(config) {
 	}
 
 	phy_features.ftm_responder = device_extended_features(phy.extended_features, NL80211_EXT_FEATURE_ENABLE_FTM_RESPONDER);
-	phy_features.beacon_protection = device_extended_features(phy.extended_features, NL80211_EXT_FEATURE_BEACON_PROTECTION);
 	phy_features.radar_background = device_extended_features(phy.extended_features, NL80211_EXT_FEATURE_RADAR_BACKGROUND);
 	phy_features.cipher_gcmp256 = iface.phy_cipher_gcmp256(phy);
 }
@@ -540,10 +533,6 @@ function generate(config) {
 	append_vars(config, [ 'rssi_reject_assoc_rssi', 'rssi_reject_assoc_timeout', 'rssi_ignore_probe_request', 'iface_max_num_sta' ]);
 
 	/* ACS / Radar*/
-	if (config.band == '2g' && !config.channel) {
-		set_default(config, 'chanlist', [ '1', '6', '11' ]);
-		set_default(config, 'acs_chan_bias', '1:0.8 6:0.8 11:0.8');
-	}
 	if (!phy_features.radar_background || config.band != '5g')
 		delete config.enable_background_radar;
 	else
