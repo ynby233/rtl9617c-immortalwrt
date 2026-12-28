@@ -99,6 +99,12 @@ def prepare(folder, tag, plans):
                 require(('luci-app-tyf-update ' in manifest)==(channel=='Personal'),'OTA selection mismatch')
                 if channel=='Personal':
                     require('luci-theme-argon ' in manifest,'Missing Argon')
+                    if 'CONFIG_PACKAGE_usteer=m' in config:
+                        feed = src / 'usteer'
+                        require((feed / 'packages.adb').stat().st_size > 0, 'Missing local APK index')
+                        for package in ('usteer', 'luci-app-usteer', 'luci-i18n-usteer-zh-cn'):
+                            require(len(list(feed.glob(package + '-[0-9]*.apk'))) == 1 and
+                                    not re.search('^' + package + ' ', manifest, re.M), 'Expected optional ' + package)
                 rescue=src/(image.stem+'-Recovery.itb')
                 require(rescue.read_bytes()[:4]==bytes.fromhex('d00dfeed'),'Invalid recovery')
                 (folder/name).write_bytes(raw)
@@ -160,6 +166,8 @@ def publish(tag, plans, run, attempt):
         links=[f'[下载]({assets_url}{filename(tag,channel,d)})' for d in BOARDS]
         notes.append('| '+' | '.join(['上游原版' if channel=='Upstream' else '个人自用版']+links)+' |')
     notes+=['','自用版包含 Argon、手动确认的在线更新和诊断工具。恢复镜像单独存于 Recovery.zip，勿作为常规升级文件写入。','']
+    if Path('artifacts/result-Personal-asic/usteer/packages.adb').is_file():
+        notes+=['自用版提供同批签名的 Usteer 离线软件源。可在系统 → 软件包中搜索 usteer，按需安装或移除服务、界面和中文包。保留配置升级时，原已启用的服务会随配置恢复。','']
     status=Path('artifacts/result-Personal-asic/patches/status.txt')
     if status.exists():
         for line in status.read_text().splitlines():

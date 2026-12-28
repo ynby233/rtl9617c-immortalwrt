@@ -100,7 +100,7 @@ def plan(env):
     if not all(re.fullmatch('[a-f0-9]{40}',s) for s in hashes):
         raise ValueError('Invalid lock')
     digest=hashlib.sha256(json.dumps([refs,spec],sort_keys=True).encode())
-    for file in ['ci/common.config','ci/build.sh','ci/profiles.py','ci/cache.sh','ci/apply-wfo.sh','ci/plan.py','ci/index.py']:
+    for file in ['ci/common.config','ci/build.sh','ci/usteer-feed.sh','ci/profiles.py','ci/cache.sh','ci/apply-wfo.sh','ci/plan.py','ci/index.py']:
         digest.update(Path(file).read_bytes())
     ident=digest.hexdigest()
     skip=False

@@ -127,6 +127,29 @@ RUST
     fi
   fi
   printf '\nCONFIG_DEVEL=y\n' >> .config
+  if [[ $CHANNEL == Personal && $MODE == image ]]; then
+    cat >> .config <<'USTEER'
+CONFIG_SIGNED_PACKAGES=y
+CONFIG_SIGN_EACH_PACKAGE=y
+CONFIG_PACKAGE_usteer=m
+CONFIG_PACKAGE_luci-app-usteer=m
+CONFIG_PACKAGE_luci-i18n-usteer-zh-cn=m
+USTEER
+    # Build the offline feed once, before the board-specific rootfs copies.
+    cp "$root/ci/usteer-feed.sh" scripts/tyf-usteer-feed.sh
+    python3 - <<'PY'
+from pathlib import Path
+p = Path('package/Makefile')
+s = p.read_text()
+anchor = '$(curdir)/install: $(TMP_DIR)/.build $(curdir)/merge $(curdir)/merge-index\n'
+if s.count(anchor) != 1:
+    raise SystemExit('Review package/install prerequisites for the offline feed')
+p.write_text(s.replace(anchor, anchor + '\tbash $(TOPDIR)/scripts/tyf-usteer-feed.sh $(TOPDIR) $(PACKAGE_DIR_ALL) $(STAGING_DIR_HOST)/bin/apk $(BUILD_KEY_APK_SEC)\n'))
+PY
+    # These platform feeds do not exist on the official snapshot mirror.
+    sed -i -e 's|echo '\''%U/targets/%S/packages/packages.adb|echo '\''# %U/targets/%S/packages/packages.adb|' \
+      -e '/%U\/packages\/%A\/$(feed)\/packages.adb/s/filter m,/filter m rtl9617c_toys,$(feed) /' include/feeds.mk
+  fi
   if [[ -f include/rust-package.mk && -f tools/rust/Makefile ]]; then
     cat >> .config <<'RUST'
 CONFIG_RUST_TOOLCHAINOPTS=y
@@ -146,6 +169,12 @@ RUST
   make defconfig
   cp .config "$out/full.config"
   grep -qx 'CONFIG_CCACHE=y' .config
+  if [[ $CHANNEL == Personal && $MODE == image ]]; then
+    for opt in SIGNED_PACKAGES SIGN_EACH_PACKAGE; do grep -qx "CONFIG_$opt=y" .config; done
+    for p in usteer luci-app-usteer luci-i18n-usteer-zh-cn; do
+      grep -qx "CONFIG_PACKAGE_$p=m" .config || { echo "::error::Expected optional $p"; exit 1; }
+    done
+  fi
   if [[ -f include/rust-package.mk && -f tools/rust/Makefile ]]; then
     for opt in USE_RUST_PREBUILT USE_RUST_TOOLCHAIN RUST_SCCACHE; do
       grep -qx "CONFIG_$opt=y" .config || { echo "::error::Missing $opt"; exit 1; }
@@ -191,6 +220,19 @@ if [[ $MODE == image ]]; then
   if ! make -j"$jobs"; then
     echo '::warning::Parallel build failed. Retrying serially with verbose logs.'
     make -j1 V=s
+  fi
+  if [[ $CHANNEL == Personal ]]; then
+    cp -r files/usr/share/tyf-usteer "$out/usteer"
+    test -s "$out/usteer/packages.adb"
+    # Test the package solver on the actual shared root using its own trust store.
+    for rootfs in "$PWD"/build_dir/target-*/root-taurus; do
+      test -s "$rootfs/usr/share/tyf-usteer/packages.adb"
+      test ! -e "$rootfs/sbin/usteerd"
+      sh -n "$rootfs/etc/uci-defaults/09-tyf-usteer"
+      staging_dir/host/bin/apk --root "$rootfs" --keys-dir "$rootfs/etc/apk/keys" \
+        --arch "$(cat "$rootfs/etc/apk/arch")" --no-network --repositories-file /dev/null \
+        --repository "file://$PWD/files/usr/share/tyf-usteer/packages.adb" add --simulate usteer luci-app-usteer luci-i18n-usteer-zh-cn
+    done
   fi
   if [[ $DEVICE == all || $DEVICE == both ]]; then
     python3 "$root/ci/profiles.py" collect "${required[@]}"
