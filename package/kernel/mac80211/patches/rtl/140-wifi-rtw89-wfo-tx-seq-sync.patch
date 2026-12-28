@@ -1,0 +1,90 @@
+--- a/drivers/net/wireless/realtek/rtw89/wfo.c
++++ b/drivers/net/wireless/realtek/rtw89/wfo.c
+@@ -19,8 +19,8 @@
+ #include <net/mac80211.h>
+ 
+ #include <linux/rtl9617c-wfo.h>
+-#if !defined(RTL9617C_WFO_ABI_VERSION) || RTL9617C_WFO_ABI_VERSION < 0x00010003U
+-#error "<linux/rtl9617c-wfo.h> is older than WFO ABI 0x00010003; refresh kernel build tree (make target/linux/clean && make target/linux/compile) or sync target/linux/taurus/files-6.18/include/linux/rtl9617c-wfo.h"
++#if !defined(RTL9617C_WFO_ABI_VERSION) || RTL9617C_WFO_ABI_VERSION < 0x00010004U
++#error "<linux/rtl9617c-wfo.h> is older than WFO ABI 0x00010004; refresh kernel build tree (make target/linux/clean && make target/linux/compile) or sync target/linux/taurus/files-6.18/include/linux/rtl9617c-wfo.h"
+ #endif
+ 
+ #include "ap_muru.h"
+@@ -1446,6 +1446,67 @@ static void rtw89_wfo_host_sync_tx_pn(void *host_ctx, u8 macid, u8 keyidx,
+ 	rcu_read_unlock();
+ }
+ 
++static struct ieee80211_sta *rtw89_wfo_find_sta_by_macid(struct rtw89_wfo *wfo,
++							 u8 macid)
++{
++	struct rtw89_dev *rtwdev = wfo->rtwdev;
++	struct rtw89_sta_link *rtwsta_link;
++	struct ieee80211_sta *sta = NULL;
++
++	rtwsta_link = rtw89_assoc_link_rcu_dereference(rtwdev, macid);
++	if (rtwsta_link)
++		sta = rtwsta_link_to_sta(rtwsta_link);
++	if (!sta && !is_zero_ether_addr(wfo->peer_addr[macid])) {
++		sta = ieee80211_find_sta_by_ifaddr(
++			rtwdev->hw, wfo->peer_addr[macid],
++			rtw89_wfo_bssid_arg(wfo->peer_bssid[macid]));
++		if (!sta)
++			sta = ieee80211_find_sta_by_ifaddr(
++				rtwdev->hw, wfo->peer_addr[macid], NULL);
++	}
++	if (sta && rtw89_sta_get_main_macid(sta_to_rtwsta(sta)) != macid)
++		return NULL;
++	return sta;
++}
++
++static void rtw89_wfo_host_sync_tx_seq(void *host_ctx, u8 macid, u8 tid,
++				       u16 seq)
++{
++	struct rtw89_wfo *wfo = host_ctx;
++	struct ieee80211_sta *sta;
++
++	if (!macid || macid >= RTL9617C_WFO_MAX_MACIDS ||
++	    tid >= RTL9617C_WFO_MAX_TIDS)
++		return;
++
++	rcu_read_lock();
++	sta = rtw89_wfo_find_sta_by_macid(wfo, macid);
++	if (sta)
++		ieee80211_sta_set_tx_seq(sta, tid, seq);
++	rcu_read_unlock();
++}
++
++static bool rtw89_wfo_host_get_tx_seq(void *host_ctx, u8 macid, u8 tid,
++				      u16 *seq)
++{
++	struct rtw89_wfo *wfo = host_ctx;
++	struct ieee80211_sta *sta;
++	bool found = false;
++
++	if (!seq || !macid || macid >= RTL9617C_WFO_MAX_MACIDS ||
++	    tid >= RTL9617C_WFO_MAX_TIDS)
++		return false;
++
++	rcu_read_lock();
++	sta = rtw89_wfo_find_sta_by_macid(wfo, macid);
++	if (sta) {
++		*seq = ieee80211_sta_get_tx_seq(sta, tid);
++		found = true;
++	}
++	rcu_read_unlock();
++	return found;
++}
++
+ static void rtw89_wfo_host_account_ni_tx_airtime(void *host_ctx,
+ 						 const u8 *sta_addr,
+ 						 const u8 *bssid, u8 ac,
+@@ -1799,6 +1860,8 @@ static const struct rtl9617c_wfo_host_ops rtw89_wfo_host_ops = {
+ 	.sta_eosp = rtw89_wfo_host_sta_eosp,
+ 	.sync_tx_pn = rtw89_wfo_host_sync_tx_pn,
+ 	.account_ni_tx_airtime = rtw89_wfo_host_account_ni_tx_airtime,
++	.sync_tx_seq = rtw89_wfo_host_sync_tx_seq,
++	.get_tx_seq = rtw89_wfo_host_get_tx_seq,
+ };
+ 
+ static void rtw89_wfo_apply_hw_caps(struct rtw89_wfo *wfo,
