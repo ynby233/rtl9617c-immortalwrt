@@ -24,6 +24,7 @@ void rtl_fe_remove_port(struct rtl_fe *fe, struct net_device *netdev);
 int rtl_fe_flush_port(struct rtl_fe *fe, struct net_device *netdev);
 int rtl_fe_add_wifi_port(struct rtl_fe *fe, struct net_device *netdev,
 			 unsigned int id);
+void rtl_fe_detach_wifi_port(struct rtl_fe *fe, struct net_device *netdev);
 int rtl_fe_wifi_peer_route(struct rtl_fe *fe, struct net_device *netdev,
 			   const u8 *address, unsigned int destination);
 int rtl_fe_setup_tc(struct rtl_fe *fe, struct net_device *netdev,
@@ -73,6 +74,11 @@ static inline int rtl_fe_add_wifi_port(struct rtl_fe *fe,
 				       unsigned int id)
 {
 	return -EOPNOTSUPP;
+}
+
+static inline void rtl_fe_detach_wifi_port(struct rtl_fe *fe,
+					   struct net_device *netdev)
+{
 }
 
 static inline int rtl_fe_wifi_peer_route(struct rtl_fe *fe,

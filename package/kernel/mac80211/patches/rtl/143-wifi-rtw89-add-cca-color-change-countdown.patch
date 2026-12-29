@@ -1,0 +1,132 @@
+From: crysister <crysister@users.noreply.github.com>
+Subject: [PATCH] wifi: rtw89: drive HE BSS Color Change (CCA) countdown and completion
+
+rtw89 offloads beacon transmission to firmware and uses csa_beacon_work
+to step through CSA countdown beacons at beacon_int intervals before
+calling ieee80211_csa_finish(). However, HE BSS Color Change Announcement
+(CCA) was never hooked up to this periodic countdown worker:
+
+1. When hostapd starts CCA via NL80211_CMD_COLOR_CHANGE, mac80211 sets
+   conf->color_change_active = true, temporarily disables BSS color
+   (color=0, enabled=0), and notifies BSS_CHANGED_BEACON. rtw89 only
+   uploaded the initial beacon once and never scheduled periodic
+   countdown updates or called ieee80211_color_change_finish().
+2. Meanwhile, any asynchronous TIM update via update_beacon_work calls
+   ieee80211_beacon_get_tim(), which decrements cntdwn_current_counter
+   on every call and triggers "beacon TX faster than countdown
+   (channel/color switch) completion" once the counter reaches 1 while
+   color_change_active remains stuck true forever. hostapd then stays
+   permanently deadlocked with "Cannot set beacons during CCA period"
+   and hardware BSS color remains disabled (0).
+
+Fix this by:
+- Scheduling csa_beacon_work at beacon_int intervals whenever
+  BSS_CHANGED_BEACON runs with conf->color_change_active set.
+- Handling both csa_active and color_change_active in
+  rtw89_core_csa_beacon_work() and calling ieee80211_color_change_finish()
+  when the CCA countdown completes.
+- Skipping asynchronous update_beacon_work beacon fetches while CSA or
+  CCA countdown is active so set_tim() traffic cannot prematurely burn
+  through the countdown (csa_beacon_work already refreshes TIM every
+  beacon_int).
+- Cancelling update_beacon_work and csa_beacon_work in rtw89_ops_stop_ap().
+
+Signed-off-by: crysister <crysister@users.noreply.github.com>
+
+--- a/drivers/net/wireless/realtek/rtw89/core.c
++++ b/drivers/net/wireless/realtek/rtw89/core.c
+@@ -7068,15 +7068,27 @@ void rtw89_core_update_beacon_work(struct wiphy *wiphy, struct wiphy_work *work)
+ 	struct rtw89_dev *rtwdev;
+ 	struct rtw89_vif_link *rtwvif_link = container_of(work, struct rtw89_vif_link,
+ 							  update_beacon_work);
++	struct ieee80211_bss_conf *bss_conf;
++	bool cntdwn_active;
+ 
+ 	lockdep_assert_wiphy(wiphy);
+ 
+ 	rtwdev = rtwvif_link->rtwvif->rtwdev;
+ 
+ 	if (!test_bit(RTW89_FLAG_RUNNING, rtwdev->flags) ||
+ 	    rtwvif_link->net_type != RTW89_NET_TYPE_AP_MODE)
+ 		return;
+ 
++	/* Let csa_beacon_work own beacon_get_tim() during CSA/CCA so TIM
++	 * updates do not prematurely decrement the countdown counter.
++	 */
++	rcu_read_lock();
++	bss_conf = rtw89_vif_rcu_dereference_link(rtwvif_link, true);
++	cntdwn_active = bss_conf->csa_active || bss_conf->color_change_active;
++	rcu_read_unlock();
++	if (cntdwn_active)
++		return;
++
+ 	rtw89_chip_h2c_update_beacon(rtwdev, rtwvif_link);
+ }
+ 
+@@ -7089,6 +7101,7 @@ void rtw89_core_csa_beacon_work(struct wiphy *wiphy, struct wiphy_work *work)
+ 	struct rtw89_dev *rtwdev = rtwvif->rtwdev;
+ 	struct ieee80211_bss_conf *bss_conf;
+ 	unsigned int delay;
++	bool csa_active, color_change_active;
+ 
+ 	lockdep_assert_wiphy(wiphy);
+ 
+@@ -7099,22 +7112,26 @@ void rtw89_core_csa_beacon_work(struct wiphy *wiphy, struct wiphy_work *work)
+ 	rcu_read_lock();
+ 
+ 	bss_conf = rtw89_vif_rcu_dereference_link(rtwvif_link, true);
+-	if (!bss_conf->csa_active) {
++	csa_active = bss_conf->csa_active;
++	color_change_active = bss_conf->color_change_active;
++	if (!csa_active && !color_change_active) {
+ 		rcu_read_unlock();
+ 		return;
+ 	}
+ 
+-	delay = ieee80211_tu_to_usec(bss_conf->beacon_int);
++	delay = ieee80211_tu_to_usec(bss_conf->beacon_int ? : 100);
+ 
+ 	rcu_read_unlock();
+ 
+ 	if (!ieee80211_beacon_cntdwn_is_complete(vif, rtwvif_link->link_id)) {
+ 		rtw89_chip_h2c_update_beacon(rtwdev, rtwvif_link);
+ 
+ 		wiphy_delayed_work_queue(wiphy, &rtwvif_link->csa_beacon_work,
+ 					 usecs_to_jiffies(delay));
+-	} else {
++	} else if (csa_active) {
+ 		ieee80211_csa_finish(vif, rtwvif_link->link_id);
++	} else if (color_change_active) {
++		ieee80211_color_change_finish(vif, rtwvif_link->link_id);
+ 	}
+ }
+ 
+--- a/drivers/net/wireless/realtek/rtw89/mac80211.c
++++ b/drivers/net/wireless/realtek/rtw89/mac80211.c
+@@ -1002,6 +1002,16 @@ static void rtw89_ops_link_info_changed(struct ieee80211_hw *hw,
+ 			rtw89_reg_6ghz_recalc(rtwdev, rtwvif_link, false);
+ 
+ 		rtw89_chip_h2c_update_beacon(rtwdev, rtwvif_link);
++
++		if (conf->color_change_active &&
++		    test_bit(RTW89_FLAG_RUNNING, rtwdev->flags)) {
++			unsigned int delay =
++				ieee80211_tu_to_usec(conf->beacon_int ? : 100);
++
++			wiphy_delayed_work_queue(hw->wiphy,
++						 &rtwvif_link->csa_beacon_work,
++						 usecs_to_jiffies(delay));
++		}
+ 	}
+ 
+ 	if (changed & BSS_CHANGED_ERP_SLOT)
+@@ -1219,6 +1229,9 @@ void rtw89_ops_stop_ap(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 		return;
+ 	}
+ 
++	wiphy_work_cancel(hw->wiphy, &rtwvif_link->update_beacon_work);
++	wiphy_delayed_work_cancel(hw->wiphy, &rtwvif_link->csa_beacon_work);
++
+ 	rtw89_ap_muru_ap_stop(rtwdev, rtwvif_link);
+ 	rtw89_wfo_vif_down(rtwdev, vif);
+ 	rtw89_ap_twt_vif_stop(rtwdev, rtwvif_link);

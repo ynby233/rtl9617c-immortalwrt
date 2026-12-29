@@ -607,7 +607,7 @@ static int rtl_fe_bridge_learn(struct rtl_fe_bridge *bridge,
 		struct net_device *out_port = __dev_get_by_index(packet->net,
 								 out->port);
 
-		if (!brdev || data.input->wifi_id ||
+		if (!brdev || data.input->source == FE_SOURCE_WIFI ||
 		    !br_multicast_enabled(brdev))
 			return -EOPNOTSUPP;
 		if (rtl_fe_bridge_host_joined(brdev, in->destination))

@@ -1,0 +1,110 @@
+From: crysister <crysister@users.noreply.github.com>
+Subject: [PATCH] wifi: rtw89: cancel per-vif wiphy works on L2 SER reset to avoid NULL deref
+
+During an L2 SER reset, ser_l2_reset_st_pre_hdl() calls rtw89_core_stop()
+followed by ser_reset_mac_binding() -> ser_reset_vif(), which clears
+rtwdev->rtwvifs_list before triggering ieee80211_restart_hw(). However,
+ser_reset_vif() only deinitializes p2p_noa_once and forgets to cancel
+per-vif/per-link wiphy works (roc.roc_work, update_beacon_work,
+csa_beacon_work, and mcc_gc_detect_beacon_work). In addition,
+rtw89_ops_set_tim() and rtw89_ops_channel_switch_beacon() queue
+update_beacon_work / csa_beacon_work without checking RTW89_FLAG_RUNNING.
+
+If ieee80211_reconfig() subsequently fails (e.g. mac init timeout),
+ieee80211_handle_reconfig_failure() clears IEEE80211_SDATA_IN_DRIVER and
+shuts down all interfaces via cfg80211_shutdown_all_interfaces(). During
+__sta_info_flush(), rtw89_ops_set_tim() can (re-)queue
+rtwvif_link->update_beacon_work onto rdev->wiphy_work_list. Because
+IEEE80211_SDATA_IN_DRIVER is already cleared, ieee80211_do_stop() skips
+drv_remove_interface() and immediately executes memset(sdata->vif.drv_priv,
+0, ...), zeroing the queued wiphy_work's list pointers while it is still
+linked on rdev->wiphy_work_list. Moments later, ieee80211_stop_device()
+calls wiphy_work_flush() -> cfg80211_process_wiphy_works(), causing a
+kernel NULL pointer dereference panic.
+
+Fix this by:
+1. Cancelling roc.roc_work, update_beacon_work, csa_beacon_work, and
+   mcc_gc_detect_beacon_work in ser_reset_vif().
+2. Guarding rtw89_ops_set_tim(), rtw89_ops_channel_switch_beacon(),
+   rtw89_core_update_beacon_work(), and rtw89_core_csa_beacon_work()
+   with RTW89_FLAG_RUNNING.
+
+Signed-off-by: crysister <crysister@users.noreply.github.com>
+
+--- a/drivers/net/wireless/realtek/rtw89/core.c
++++ b/drivers/net/wireless/realtek/rtw89/core.c
+@@ -7071,10 +7071,11 @@ void rtw89_core_update_beacon_work(struct wiphy *wiphy, struct wiphy_work *work)
+ 
+ 	lockdep_assert_wiphy(wiphy);
+ 
+-	if (rtwvif_link->net_type != RTW89_NET_TYPE_AP_MODE)
++	rtwdev = rtwvif_link->rtwvif->rtwdev;
++
++	if (!test_bit(RTW89_FLAG_RUNNING, rtwdev->flags) ||
++	    rtwvif_link->net_type != RTW89_NET_TYPE_AP_MODE)
+ 		return;
+ 
+-	rtwdev = rtwvif_link->rtwvif->rtwdev;
+-
+ 	rtw89_chip_h2c_update_beacon(rtwdev, rtwvif_link);
+ }
+@@ -7091,7 +7092,8 @@ void rtw89_core_csa_beacon_work(struct wiphy *wiphy, struct wiphy_work *work)
+ 
+ 	lockdep_assert_wiphy(wiphy);
+ 
+-	if (rtwvif_link->net_type != RTW89_NET_TYPE_AP_MODE)
++	if (!test_bit(RTW89_FLAG_RUNNING, rtwdev->flags) ||
++	    rtwvif_link->net_type != RTW89_NET_TYPE_AP_MODE)
+ 		return;
+ 
+ 	rcu_read_lock();
+--- a/drivers/net/wireless/realtek/rtw89/mac80211.c
++++ b/drivers/net/wireless/realtek/rtw89/mac80211.c
+@@ -1239,11 +1239,15 @@ static void rtw89_ops_stop_ap(struct ieee80211_hw *hw,
+ static int rtw89_ops_set_tim(struct ieee80211_hw *hw, struct ieee80211_sta *sta,
+ 			     bool set)
+ {
++	struct rtw89_dev *rtwdev = hw->priv;
+ 	struct rtw89_sta *rtwsta = sta_to_rtwsta(sta);
+ 	struct rtw89_vif *rtwvif = rtwsta->rtwvif;
+ 	struct rtw89_vif_link *rtwvif_link;
+ 	unsigned int link_id;
+ 
++	if (!test_bit(RTW89_FLAG_RUNNING, rtwdev->flags) || !rtwvif)
++		return 0;
++
+ 	rtw89_vif_for_each_link(rtwvif, rtwvif_link, link_id)
+ 		wiphy_work_queue(hw->wiphy, &rtwvif_link->update_beacon_work);
+ 
+@@ -1928,6 +1932,9 @@ static void rtw89_ops_channel_switch_beacon(struct ieee80211_hw *hw,
+ 	struct rtw89_dev *rtwdev = hw->priv;
+ 	struct rtw89_vif_link *rtwvif_link;
+ 
++	if (!test_bit(RTW89_FLAG_RUNNING, rtwdev->flags))
++		return;
++
+ 	BUILD_BUG_ON(RTW89_MLD_NON_STA_LINK_NUM != 1);
+ 
+ 	rtwvif_link = rtw89_get_designated_link(rtwvif);
+--- a/drivers/net/wireless/realtek/rtw89/ser.c
++++ b/drivers/net/wireless/realtek/rtw89/ser.c
+@@ -301,12 +301,19 @@ static void drv_resume_rx(struct rtw89_ser *ser)
+ 
+ static void ser_reset_vif(struct rtw89_dev *rtwdev, struct rtw89_vif *rtwvif)
+ {
++	struct wiphy *wiphy = rtwdev->hw->wiphy;
+ 	struct rtw89_vif_link *rtwvif_link;
+ 	unsigned int link_id;
+ 
+ 	rtwvif->tdls_peer = 0;
++	wiphy_delayed_work_cancel(wiphy, &rtwvif->roc.roc_work);
+ 
+ 	rtw89_vif_for_each_link(rtwvif, rtwvif_link, link_id) {
++		wiphy_work_cancel(wiphy, &rtwvif_link->update_beacon_work);
++		wiphy_delayed_work_cancel(wiphy, &rtwvif_link->csa_beacon_work);
++		wiphy_delayed_work_cancel(wiphy,
++					  &rtwvif_link->mcc_gc_detect_beacon_work);
++
+ 		rtw89_core_release_bit_map(rtwdev->hw_port, rtwvif_link->port);
+ 		rtwvif_link->net_type = RTW89_NET_TYPE_NO_LINK;
+ 		rtwvif_link->trigger = false;

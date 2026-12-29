@@ -1,0 +1,42 @@
+From: Antigravity <dev@rtl9617c.local>
+Subject: [PATCH] wifi: rtw89: expedite per-STA teardown RCU barriers
+
+Pair with mac80211 AP STA teardown speedup so deleting a stale roaming
+station does not block hostapd across two extra ~50-60 ms normal RCU
+grace periods in rtw89_wfo_key() / rtw89_wfo_sta_remove() and
+rtw89_assoc_link_clr(). Also skip waiting in rtw89_wfo_key(!added) when
+no cached key pointer was cleared.
+
+--- a/drivers/net/wireless/realtek/rtw89/core.h
++++ b/drivers/net/wireless/realtek/rtw89/core.h
+@@ -6892,7 +6892,7 @@ static inline void rtw89_assoc_link_clr(struct rtw89_sta_link *rtwsta_link)
+ 
+ 	rcu_assign_pointer(rtwdev->assoc_link_on_macid[rtwsta_link->mac_id],
+ 			   NULL);
+-	synchronize_rcu();
++	synchronize_rcu_expedited();
+ }
+ 
+ static inline struct rtw89_sta_link *
+--- a/drivers/net/wireless/realtek/rtw89/wfo.c
++++ b/drivers/net/wireless/realtek/rtw89/wfo.c
+@@ -3266,8 +3266,8 @@ void rtw89_wfo_key(struct rtw89_dev *rtwdev, struct ieee80211_vif *vif,
+ 			 atomic64_read(&key->tx_pn), pairwise_ccmp, added);
+ 	mutex_unlock(&wfo->ctrl_mutex);
+ 
+-	if (!added)
+-		synchronize_rcu();
++	if (!added && cleared)
++		synchronize_rcu_expedited();
+ }
+ 
+ int rtw89_wfo_flush_key(struct rtw89_dev *rtwdev, unsigned int index)
+@@ -3371,7 +3371,7 @@ void rtw89_wfo_sta_remove(struct rtw89_dev *rtwdev, struct ieee80211_vif *vif,
+ 	mutex_unlock(&wfo->ctrl_mutex);
+ 
+ 	if (had_key)
+-		synchronize_rcu();
++		synchronize_rcu_expedited();
+ }
+ 
+ struct rtw89_wfo_sta_count {

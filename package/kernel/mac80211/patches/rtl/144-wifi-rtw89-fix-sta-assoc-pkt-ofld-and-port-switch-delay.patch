@@ -1,0 +1,150 @@
+From: Antigravity <dev@rtl9617c.local>
+Subject: [PATCH] wifi: rtw89: eliminate ~470 ms STA association delay on 8852C AP FW
+
+When RTL8852CE runs in STA mode on AP firmware (rtw8852c_ap_fw.bin), every
+association incurs ~470 ms of artificial latency after AssocResp:
+
+1. rtw8852c_ap_fw.bin does not compile in Intl8852C_PKTOfld_RAM.c, so the
+   three H2C_FUNC_PACKET_OFLD commands in rtw89_fw_h2c_general_pkt()
+   (PS-Poll, Null Data, QoS Null) never receive a PKT_OFLD_RSP C2H and
+   each block for the full 100 ms rtw89_wait_for_cond_eval() timeout
+   (~330 ms total). Mark RTL8852C AP FW with RTW89_FW_FEATURE_NO_PKT_OFLD,
+   skip packet offload when set, preserve real error codes in
+   rtw89_fw_h2c_add_general_pkt(), and stop early on -ETIMEDOUT.
+
+2. rtw89_mac_port_cfg_func_sw() unconditionally executes
+   msleep(beacon_int + 1) (~101-201 ms) even on post-RTL8852A chips in
+   STA (INFRA / NO_LINK) mode. Disassembly of vendor HALMAC
+   _patch_port_dis_flow() / chk_patch_port_dis_flow() confirms that
+   dly_port_tu(bcn_int + 1) is only needed on RTL8852A or beacon-emitting
+   ports (AP / AD_HOC); post-8852A STA ports clear B_AX_PORT_FUNC_EN
+   immediately.
+
+--- a/drivers/net/wireless/realtek/rtw89/core.h
++++ b/drivers/net/wireless/realtek/rtw89/core.h
+@@ -4987,6 +4987,7 @@ enum rtw89_fw_feature {
+ 	RTW89_FW_FEATURE_LPS_ML_INFO_V1,
+ 	RTW89_FW_FEATURE_SER_POST_RECOVER_DMAC,
+ 	RTW89_FW_FEATURE_TX_HISTORY_V1,
++	RTW89_FW_FEATURE_NO_PKT_OFLD,
+ 
+ 	NUM_OF_RTW89_FW_FEATURES,
+ };
+--- a/drivers/net/wireless/realtek/rtw89/fw.c
++++ b/drivers/net/wireless/realtek/rtw89/fw.c
+@@ -974,6 +974,9 @@ static void rtw89_fw_iterate_feature_cfg(struct rtw89_fw_info *fw,
+ 		for (int n = 0; n < ent->size; n++)
+ 			RTW89_CLR_FW_FEATURE(ent->feature + n, fw);
+ 	}
++
++	if (chip->chip_id == RTL8852C && variant && variant->ap_fw)
++		RTW89_SET_FW_FEATURE(RTW89_FW_FEATURE_NO_PKT_OFLD, fw);
+ }
+ 
+ static void rtw89_fw_recognize_features(struct rtw89_dev *rtwdev)
+@@ -3039,8 +3042,10 @@ static int rtw89_fw_h2c_add_general_pkt(struct rtw89_dev *rtwdev,
+ 	ret = rtw89_fw_h2c_add_pkt_offload(rtwdev, &info->id, skb);
+ 	kfree_skb(skb);
+ 
+-	if (ret)
+-		goto err;
++	if (ret) {
++		kfree(info);
++		return ret;
++	}
+ 
+ 	list_add_tail(&info->list, &rtwvif_link->general_pkt_list);
+ 	*id = info->id;
+@@ -3091,12 +3096,21 @@ int rtw89_fw_h2c_general_pkt(struct rtw89_dev *rtwdev,
+ 	struct sk_buff *skb;
+ 	int ret;
+ 
+-	rtw89_fw_h2c_add_general_pkt(rtwdev, rtwvif_link,
+-				     RTW89_PKT_OFLD_TYPE_PS_POLL, &pkt_id_ps_poll);
+-	rtw89_fw_h2c_add_general_pkt(rtwdev, rtwvif_link,
+-				     RTW89_PKT_OFLD_TYPE_NULL_DATA, &pkt_id_null);
+-	rtw89_fw_h2c_add_general_pkt(rtwdev, rtwvif_link,
+-				     RTW89_PKT_OFLD_TYPE_QOS_NULL, &pkt_id_qos_null);
++	if (RTW89_CHK_FW_FEATURE(NO_PKT_OFLD, &rtwdev->fw))
++		return 0;
++
++	ret = rtw89_fw_h2c_add_general_pkt(rtwdev, rtwvif_link,
++					   RTW89_PKT_OFLD_TYPE_PS_POLL,
++					   &pkt_id_ps_poll);
++	if (ret != -ETIMEDOUT && ret != -EOPNOTSUPP) {
++		ret = rtw89_fw_h2c_add_general_pkt(rtwdev, rtwvif_link,
++						   RTW89_PKT_OFLD_TYPE_NULL_DATA,
++						   &pkt_id_null);
++		if (ret != -ETIMEDOUT && ret != -EOPNOTSUPP)
++			rtw89_fw_h2c_add_general_pkt(rtwdev, rtwvif_link,
++						     RTW89_PKT_OFLD_TYPE_QOS_NULL,
++						     &pkt_id_qos_null);
++	}
+ 
+ 	skb = rtw89_fw_h2c_alloc_skb_with_hdr(rtwdev, H2C_GENERAL_PKT_LEN);
+ 	if (!skb) {
+@@ -6558,6 +6572,9 @@ int rtw89_fw_h2c_del_pkt_offload(struct rtw89_dev *rtwdev, u8 id)
+ 	u8 *cmd;
+ 	int ret;
+ 
++	if (RTW89_CHK_FW_FEATURE(NO_PKT_OFLD, &rtwdev->fw))
++		return -EOPNOTSUPP;
++
+ 	skb = rtw89_fw_h2c_alloc_skb_with_hdr(rtwdev, H2C_LEN_PKT_OFLD);
+ 	if (!skb) {
+ 		rtw89_err(rtwdev, "failed to alloc skb for h2c pkt offload\n");
+@@ -6598,6 +6615,9 @@ int rtw89_fw_h2c_add_pkt_offload(struct rtw89_dev *rtwdev, u8 *id,
+ 	u8 alloc_id;
+ 	int ret;
+ 
++	if (RTW89_CHK_FW_FEATURE(NO_PKT_OFLD, &rtwdev->fw))
++		return -EOPNOTSUPP;
++
+ 	alloc_id = rtw89_core_acquire_bit_map(rtwdev->pkt_offload,
+ 					      RTW89_MAX_PKT_OFLD_NUM);
+ 	if (alloc_id == RTW89_MAX_PKT_OFLD_NUM)
+--- a/drivers/net/wireless/realtek/rtw89/mac.c
++++ b/drivers/net/wireless/realtek/rtw89/mac.c
+@@ -4629,12 +4629,16 @@ static void rtw89_mac_port_cfg_func_sw(struct rtw89_dev *rtwdev,
+ 	const struct rtw89_chip_info *chip = rtwdev->chip;
+ 	struct ieee80211_bss_conf *bss_conf;
+ 	bool need_backup = false;
+-	u32 backup_val;
++	u32 port_cfg, backup_val;
++	u8 prev_net_type;
+ 	u16 beacon_int;
+ 
+-	if (!rtw89_read32_port_mask(rtwdev, rtwvif_link, p->port_cfg, B_AX_PORT_FUNC_EN))
++	port_cfg = rtw89_read32_port(rtwdev, rtwvif_link, p->port_cfg);
++	if (!(port_cfg & B_AX_PORT_FUNC_EN))
+ 		return;
+ 
++	prev_net_type = FIELD_GET(B_AX_NET_TYPE_MASK, port_cfg);
++
+ 	rcu_read_lock();
+ 
+ 	bss_conf = rtw89_vif_rcu_dereference_link(rtwvif_link, true);
+@@ -4647,7 +4651,8 @@ static void rtw89_mac_port_cfg_func_sw(struct rtw89_dev *rtwdev,
+ 		backup_val = rtw89_read32_port(rtwdev, rtwvif_link, p->tbtt_prohib);
+ 	}
+ 
+-	if (rtwvif_link->net_type == RTW89_NET_TYPE_AP_MODE)
++	if (prev_net_type == RTW89_NET_TYPE_AP_MODE ||
++	    rtwvif_link->net_type == RTW89_NET_TYPE_AP_MODE)
+ 		rtw89_mac_bcn_drop(rtwdev, rtwvif_link, beacon_int);
+ 
+ 	if (chip->chip_id == RTL8852A) {
+@@ -4661,7 +4666,12 @@ static void rtw89_mac_port_cfg_func_sw(struct rtw89_dev *rtwdev,
+ 				       B_AX_BCNERLY_MASK);
+ 	}
+ 
+-	msleep(beacon_int + 1);
++	if (chip->chip_id == RTL8852A ||
++	    prev_net_type == RTW89_NET_TYPE_AP_MODE ||
++	    prev_net_type == RTW89_NET_TYPE_AD_HOC ||
++	    rtwvif_link->net_type == RTW89_NET_TYPE_AP_MODE ||
++	    rtwvif_link->net_type == RTW89_NET_TYPE_AD_HOC)
++		msleep(beacon_int + 1);
+ 	rtw89_write32_port_clr(rtwdev, rtwvif_link, p->port_cfg, B_AX_PORT_FUNC_EN |
+ 							    B_AX_BRK_SETUP);
+ 	rtw89_write32_port_set(rtwdev, rtwvif_link, p->port_cfg, B_AX_TSFTR_RST);

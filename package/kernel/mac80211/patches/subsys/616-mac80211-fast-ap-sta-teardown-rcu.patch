@@ -1,0 +1,401 @@
+From: Antigravity <dev@rtl9617c.local>
+Subject: [PATCH] wifi: mac80211: coalesce and expedite RCU waits on AP STA teardown
+
+When a roaming client returns to an AP that still holds a stale authorized
+station entry (e.g. 802.11r FT-PSK A -> B -> A), hostapd synchronously
+deletes the old station via NL80211_CMD_DEL_STATION before processing the
+new FT authentication request.
+
+Previously __sta_info_destroy() incurred 4+ sequential normal
+synchronize_net() calls inside mac80211 (~50-60 ms each):
+  1. One synchronize_net() per active TX BA TID inside
+     ieee80211_sta_tear_down_BA_sessions() -> __ieee80211_stop_tx_ba_session().
+  2. One synchronize_net() between __sta_info_destroy_part1() and _part2().
+  3. One redundant synchronize_net() in _sta_info_move_state(AUTHORIZED->ASSOC)
+     even though sta->removed is already set and a full grace period just
+     completed before _part2().
+  4. One synchronize_net() in key.c increment_tailroom_need_count() when
+     ieee80211_free_sta_keys() temporarily bumps crypto_tx_tailroom_needed_cnt
+     0 -> 1 in ieee80211_key_disable_hw_accel() only to decrement it 1 -> 0
+     immediately afterwards in __ieee80211_key_destroy().
+
+Fix all four without weakening any RCU safety guarantee or enabling global
+rcu_expedited:
+  - Split TX BA teardown into prep + single shared RCU grace period + finish
+    so all active TX TIDs share one wait (expedited only for AP/AP_VLAN
+    AGG_STOP_DESTROY_STA).
+  - Use synchronize_rcu_expedited() in single-STA __sta_info_destroy() for
+    AP/AP_VLAN interfaces.
+  - Skip the redundant synchronize_net() before drv_flush in
+    _sta_info_move_state(AUTHORIZED->ASSOC) when sta->removed is already true.
+  - Avoid the pointless 0->1->0 crypto_tx_tailroom_needed_cnt bounce when
+    destroying HW-offloaded keys of an already-removed non-STA-mode station.
+
+--- a/net/mac80211/ieee80211_i.h
++++ b/net/mac80211/ieee80211_i.h
+@@ -2426,6 +2426,10 @@ static inline struct ieee80211_mgmt *
+ 	return mgmt;
+ }
+ 
++bool __ieee80211_stop_tx_ba_session_prep(struct sta_info *sta, u16 tid,
++					 enum ieee80211_agg_stop_reason reason);
++void __ieee80211_stop_tx_ba_session_finish(struct sta_info *sta, u16 tid,
++					   enum ieee80211_agg_stop_reason reason);
+ int __ieee80211_stop_tx_ba_session(struct sta_info *sta, u16 tid,
+ 				   enum ieee80211_agg_stop_reason reason);
+ void ieee80211_start_tx_ba_cb(struct sta_info *sta, int tid,
+--- a/net/mac80211/agg-tx.c
++++ b/net/mac80211/agg-tx.c
+@@ -288,8 +288,9 @@ void ieee80211_remove_tid_tx(struct sta_info *sta, int tid)
+ 	kfree_rcu(tid_tx, rcu_head);
+ }
+ 
+-int __ieee80211_stop_tx_ba_session(struct sta_info *sta, u16 tid,
+-				   enum ieee80211_agg_stop_reason reason)
++static int __ieee80211_stop_tx_ba_session_start(struct sta_info *sta, u16 tid,
++						enum ieee80211_agg_stop_reason reason,
++						bool *need_sync)
+ {
+ 	struct ieee80211_local *local = sta->local;
+ 	struct tid_ampdu_tx *tid_tx;
+@@ -303,6 +304,8 @@ int __ieee80211_stop_tx_ba_session(struct sta_info *sta, u16 tid,
+ 	};
+ 	int ret;
+ 
++	*need_sync = false;
++
+ 	lockdep_assert_wiphy(sta->local->hw.wiphy);
+ 
+ 	switch (reason) {
+@@ -373,6 +376,34 @@ int __ieee80211_stop_tx_ba_session(struct sta_info *sta, u16 tid,
+ 	 */
+ 	clear_bit(HT_AGG_STATE_OPERATIONAL, &tid_tx->state);
+ 
++	*need_sync = true;
++	return 0;
++}
++
++bool __ieee80211_stop_tx_ba_session_prep(struct sta_info *sta, u16 tid,
++					 enum ieee80211_agg_stop_reason reason)
++{
++	bool need_sync = false;
++
++	__ieee80211_stop_tx_ba_session_start(sta, tid, reason, &need_sync);
++	return need_sync;
++}
++
++void __ieee80211_stop_tx_ba_session_finish(struct sta_info *sta, u16 tid,
++					   enum ieee80211_agg_stop_reason reason)
++{
++	struct ieee80211_local *local = sta->local;
++	struct tid_ampdu_tx *tid_tx;
++	struct ieee80211_ampdu_params params = {
++		.sta = &sta->sta,
++		.tid = tid,
++		.buf_size = 0,
++		.amsdu = false,
++		.timeout = 0,
++		.ssn = 0,
++	};
++	int ret;
++
+ 	/*
+ 	 * There might be a few packets being processed right now (on
+ 	 * another CPU) that have already gotten past the aggregation
+@@ -385,8 +416,13 @@ int __ieee80211_stop_tx_ba_session(struct sta_info *sta, u16 tid,
+ 	 * telling the driver. New packets will not go through since
+ 	 * the aggregation session is no longer OPERATIONAL.
+ 	 */
+-	if (!local->in_reconfig)
+-		synchronize_net();
++	tid_tx = rcu_dereference_protected_tid_tx(sta, tid);
++	if (WARN_ON_ONCE(!tid_tx))
++		return;
++
++	params.action = reason == AGG_STOP_DESTROY_STA ?
++			IEEE80211_AMPDU_TX_STOP_FLUSH :
++			IEEE80211_AMPDU_TX_STOP_CONT;
+ 
+ 	tid_tx->stop_initiator = reason == AGG_STOP_PEER_REQUEST ?
+ 					WLAN_BACK_RECIPIENT :
+@@ -412,7 +448,25 @@ int __ieee80211_stop_tx_ba_session(struct sta_info *sta, u16 tid,
+ 	 * leaving it around ensures that we don't transmit packets
+ 	 * to the driver on this TID which might confuse it.
+ 	 */
++}
++
++int __ieee80211_stop_tx_ba_session(struct sta_info *sta, u16 tid,
++				   enum ieee80211_agg_stop_reason reason)
++{
++	struct ieee80211_local *local = sta->local;
++	bool need_sync = false;
++	int ret;
++
++	ret = __ieee80211_stop_tx_ba_session_start(sta, tid, reason,
++						   &need_sync);
++	if (ret || !need_sync)
++		return ret;
++
++	if (!local->in_reconfig)
++		synchronize_net();
++
++	__ieee80211_stop_tx_ba_session_finish(sta, tid, reason);
+ 
+ 	return 0;
+ }
+ 
+--- a/net/mac80211/ht.c
++++ b/net/mac80211/ht.c
+@@ -286,6 +286,7 @@ bool ieee80211_ht_cap_ie_to_sta_ht_cap(struct ieee80211_sub_if_data *sdata,
+ void ieee80211_sta_tear_down_BA_sessions(struct sta_info *sta,
+ 					 enum ieee80211_agg_stop_reason reason)
+ {
++	unsigned long stop_mask = 0;
+ 	int i;
+ 
+ 	lockdep_assert_wiphy(sta->local->hw.wiphy);
+@@ -296,8 +297,22 @@ void ieee80211_sta_tear_down_BA_sessions(struct sta_info *sta,
+ 					       reason != AGG_STOP_DESTROY_STA &&
+ 					       reason != AGG_STOP_PEER_REQUEST);
+ 
+-	for (i = 0; i <  IEEE80211_NUM_TIDS; i++)
+-		__ieee80211_stop_tx_ba_session(sta, i, reason);
++	for (i = 0; i < IEEE80211_NUM_TIDS; i++) {
++		if (__ieee80211_stop_tx_ba_session_prep(sta, i, reason))
++			__set_bit(i, &stop_mask);
++	}
++
++	if (stop_mask && !sta->local->in_reconfig) {
++		if (reason == AGG_STOP_DESTROY_STA &&
++		    (sta->sdata->vif.type == NL80211_IFTYPE_AP ||
++		     sta->sdata->vif.type == NL80211_IFTYPE_AP_VLAN))
++			synchronize_rcu_expedited();
++		else
++			synchronize_net();
++	}
++
++	for_each_set_bit(i, &stop_mask, IEEE80211_NUM_TIDS)
++		__ieee80211_stop_tx_ba_session_finish(sta, i, reason);
+ 
+ 	/*
+ 	 * In case the tear down is part of a reconfigure due to HW restart
+--- a/net/mac80211/sta_info.c
++++ b/net/mac80211/sta_info.c
+@@ -1526,7 +1526,8 @@ static int _sta_info_move_state(struct sta_info *sta,
+ 			 */
+ 			if (local->ops->set_key &&
+ 			    (local->ops->flush_sta || local->ops->flush)) {
+-				synchronize_net();
++				if (!sta->removed)
++					synchronize_net();
+ 				if (local->ops->flush_sta)
+ 					drv_flush_sta(local, sta->sdata, sta);
+ 				else
+@@ -1677,7 +1678,11 @@ int __must_check __sta_info_destroy(struct sta_info *sta)
+ 	if (err)
+ 		return err;
+ 
+-	synchronize_net();
++	if (sta->sdata->vif.type == NL80211_IFTYPE_AP ||
++	    sta->sdata->vif.type == NL80211_IFTYPE_AP_VLAN)
++		synchronize_rcu_expedited();
++	else
++		synchronize_net();
+ 
+ 	__sta_info_destroy_part2(sta, true);
+ 
+--- a/net/mac80211/key.c
++++ b/net/mac80211/key.c
+@@ -228,19 +228,21 @@ static int ieee80211_key_enable_hw_accel(struct ieee80211_key *key)
+ 	}
+ }
+ 
+-static void ieee80211_key_disable_hw_accel(struct ieee80211_key *key)
++static bool __ieee80211_key_disable_hw_accel(struct ieee80211_key *key,
++					     bool skip_tailroom)
+ {
+ 	struct ieee80211_sub_if_data *sdata;
+ 	struct sta_info *sta;
++	bool tailroom_skipped = false;
+ 	int ret;
+ 
+ 	might_sleep();
+ 
+ 	if (!key || !key->local->ops->set_key)
+-		return;
++		return false;
+ 
+ 	if (!(key->flags & KEY_FLAG_UPLOADED_TO_HARDWARE))
+-		return;
++		return false;
+ 
+ 	sta = key->sta;
+ 	sdata = key->sdata;
+@@ -249,12 +251,16 @@ static void ieee80211_key_disable_hw_accel(struct ieee80211_key *key)
+ 
+ 	if (key->conf.link_id >= 0 && sdata->vif.active_links &&
+ 	    !(sdata->vif.active_links & BIT(key->conf.link_id)))
+-		return;
++		return false;
+ 
+ 	if (!(key->conf.flags & (IEEE80211_KEY_FLAG_GENERATE_MMIC |
+ 				 IEEE80211_KEY_FLAG_PUT_MIC_SPACE |
+-				 IEEE80211_KEY_FLAG_RESERVE_TAILROOM)))
+-		increment_tailroom_need_count(sdata);
++				 IEEE80211_KEY_FLAG_RESERVE_TAILROOM))) {
++		if (skip_tailroom)
++			tailroom_skipped = true;
++		else
++			increment_tailroom_need_count(sdata);
++	}
+ 
+ 	key->flags &= ~KEY_FLAG_UPLOADED_TO_HARDWARE;
+ 	ret = drv_set_key(key->local, DISABLE_KEY, sdata,
+@@ -265,6 +271,13 @@ static void ieee80211_key_disable_hw_accel(struct ieee80211_key *key)
+ 			  "failed to remove key (%d, %pM) from hardware (%d)\n",
+ 			  key->conf.keyidx,
+ 			  sta ? sta->sta.addr : bcast_addr, ret);
++
++	return tailroom_skipped;
++}
++
++static void ieee80211_key_disable_hw_accel(struct ieee80211_key *key)
++{
++	__ieee80211_key_disable_hw_accel(key, false);
+ }
+ 
+ static int _ieee80211_set_tx_key(struct ieee80211_key *key, bool force)
+@@ -437,14 +450,16 @@ void ieee80211_set_default_beacon_key(struct ieee80211_link_data *link,
+ 	__ieee80211_set_default_beacon_key(link, idx);
+ }
+ 
+-static int ieee80211_key_replace(struct ieee80211_sub_if_data *sdata,
+-				 struct ieee80211_link_data *link,
+-				 struct sta_info *sta,
+-				 bool pairwise,
+-				 struct ieee80211_key *old,
+-				 struct ieee80211_key *new)
++static int ieee80211_key_replace_ex(struct ieee80211_sub_if_data *sdata,
++				    struct ieee80211_link_data *link,
++				    struct sta_info *sta,
++				    bool pairwise,
++				    struct ieee80211_key *old,
++				    struct ieee80211_key *new,
++				    bool skip_tailroom,
++				    bool *tailroom_skipped)
+ {
+ 	struct link_sta_info *link_sta = sta ? &sta->deflink : NULL;
+ 	int link_id;
+ 	int idx;
+ 	int ret = 0;
+@@ -505,7 +520,10 @@ static int ieee80211_key_replace(struct ieee80211_sub_if_data *sdata,
+ 
+ 	if (old) {
+ 		if (old->flags & KEY_FLAG_UPLOADED_TO_HARDWARE) {
+-			ieee80211_key_disable_hw_accel(old);
++			bool skipped = __ieee80211_key_disable_hw_accel(old,
++									skip_tailroom);
++			if (tailroom_skipped)
++				*tailroom_skipped = skipped;
+ 
+ 			if (new)
+ 				ret = ieee80211_key_enable_hw_accel(new);
+@@ -592,6 +610,17 @@ static int ieee80211_key_replace(struct ieee80211_sub_if_data *sdata,
+ 	return 0;
+ }
+ 
++static int ieee80211_key_replace(struct ieee80211_sub_if_data *sdata,
++				 struct ieee80211_link_data *link,
++				 struct sta_info *sta,
++				 bool pairwise,
++				 struct ieee80211_key *old,
++				 struct ieee80211_key *new)
++{
++	return ieee80211_key_replace_ex(sdata, link, sta, pairwise,
++					old, new, false, NULL);
++}
++
+ struct ieee80211_key *
+ ieee80211_key_alloc(u32 cipher, int idx, size_t key_len,
+ 		    const u8 *key_data,
+@@ -764,15 +793,18 @@ static void ieee80211_key_free_common(struct ieee80211_key *key)
+ 	kfree_sensitive(key);
+ }
+ 
+-static void __ieee80211_key_destroy(struct ieee80211_key *key,
+-				    bool delay_tailroom)
++static void __ieee80211_key_destroy_ex(struct ieee80211_key *key,
++				       bool delay_tailroom,
++				       bool tailroom_skipped)
+ {
+ 	if (key->local) {
+ 		struct ieee80211_sub_if_data *sdata = key->sdata;
+ 
+ 		ieee80211_debugfs_key_remove(key);
+ 
+-		if (delay_tailroom) {
++		if (tailroom_skipped) {
++			/* Already accounted for when uploaded to HW. */
++		} else if (delay_tailroom) {
+ 			/* see ieee80211_delayed_tailroom_dec */
+ 			sdata->crypto_tx_tailroom_pending_dec++;
+ 			wiphy_delayed_work_queue(sdata->local->hw.wiphy,
+@@ -786,6 +818,12 @@ static void __ieee80211_key_destroy(struct ieee80211_key *key,
+ 	ieee80211_key_free_common(key);
+ }
+ 
++static void __ieee80211_key_destroy(struct ieee80211_key *key,
++				    bool delay_tailroom)
++{
++	__ieee80211_key_destroy_ex(key, delay_tailroom, false);
++}
++
+ static void ieee80211_key_destroy(struct ieee80211_key *key,
+ 				  bool delay_tailroom)
+ {
+@@ -1192,25 +1230,35 @@ void ieee80211_free_sta_keys(struct ieee80211_local *local,
+ 	lockdep_assert_wiphy(local->hw.wiphy);
+ 
+ 	for (i = 0; i < ARRAY_SIZE(sta->deflink.gtk); i++) {
++		bool delay_tailroom, skip_tailroom, tailroom_skipped = false;
++
+ 		key = wiphy_dereference(local->hw.wiphy, sta->deflink.gtk[i]);
+ 		if (!key)
+ 			continue;
+-		ieee80211_key_replace(key->sdata, NULL, key->sta,
+-				      key->conf.flags & IEEE80211_KEY_FLAG_PAIRWISE,
+-				      key, NULL);
+-		__ieee80211_key_destroy(key, key->sdata->vif.type ==
+-					NL80211_IFTYPE_STATION);
++		delay_tailroom = key->sdata->vif.type == NL80211_IFTYPE_STATION;
++		skip_tailroom = sta->removed && !delay_tailroom;
++		ieee80211_key_replace_ex(key->sdata, NULL, key->sta,
++					 key->conf.flags & IEEE80211_KEY_FLAG_PAIRWISE,
++					 key, NULL, skip_tailroom,
++					 &tailroom_skipped);
++		__ieee80211_key_destroy_ex(key, delay_tailroom,
++					   tailroom_skipped);
+ 	}
+ 
+ 	for (i = 0; i < NUM_DEFAULT_KEYS; i++) {
++		bool delay_tailroom, skip_tailroom, tailroom_skipped = false;
++
+ 		key = wiphy_dereference(local->hw.wiphy, sta->ptk[i]);
+ 		if (!key)
+ 			continue;
+-		ieee80211_key_replace(key->sdata, NULL, key->sta,
+-				      key->conf.flags & IEEE80211_KEY_FLAG_PAIRWISE,
+-				      key, NULL);
+-		__ieee80211_key_destroy(key, key->sdata->vif.type ==
+-					NL80211_IFTYPE_STATION);
++		delay_tailroom = key->sdata->vif.type == NL80211_IFTYPE_STATION;
++		skip_tailroom = sta->removed && !delay_tailroom;
++		ieee80211_key_replace_ex(key->sdata, NULL, key->sta,
++					 key->conf.flags & IEEE80211_KEY_FLAG_PAIRWISE,
++					 key, NULL, skip_tailroom,
++					 &tailroom_skipped);
++		__ieee80211_key_destroy_ex(key, delay_tailroom,
++					   tailroom_skipped);
+ 	}
+ }
+ 

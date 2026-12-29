@@ -296,8 +296,8 @@ static int wifi_event(struct notifier_block *notifier, unsigned long event,
 		port = wifi_port(netdev);
 		if (port)
 			wifi_del(port);
-		if (event == NETDEV_DOWN || event == NETDEV_UNREGISTER ||
-		    (event == NETDEV_UP && !wifi_port(netdev)))
+		if (event == NETDEV_UNREGISTER ||
+		    (event == NETDEV_UP && !supported))
 			rtl9617c_ni_fe_remove_port(ni, netdev);
 	} else if (supported && (event == NETDEV_REGISTER || event == NETDEV_UP)) {
 		ret = wifi_add(netdev);
@@ -345,14 +345,21 @@ EXPORT_SYMBOL_GPL(rtl_wifi_start);
 void rtl_wifi_stop(void)
 {
 	struct rtl_wifi_port *port, *next;
+	struct device *ni;
 
 	if (wifi_registered) {
 		unregister_netdevice_notifier(&wifi_notifier);
 		wifi_registered = false;
 	}
 	rtnl_lock();
-	list_for_each_entry_safe(port, next, &wifi_ports, list)
+	ni = READ_ONCE(wifi_ni);
+	list_for_each_entry_safe(port, next, &wifi_ports, list) {
+		struct net_device *netdev = port->endpoint.netdev;
+
 		wifi_del(port);
+		if (ni)
+			rtl9617c_ni_fe_remove_port(ni, netdev);
+	}
 	WRITE_ONCE(wifi_ni, NULL);
 	rtnl_unlock();
 	synchronize_net();
