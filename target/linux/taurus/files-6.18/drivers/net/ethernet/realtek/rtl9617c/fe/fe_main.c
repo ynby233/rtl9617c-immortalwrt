@@ -2384,8 +2384,9 @@ static int rtl_fe_parse_l3_prepare(struct rtl_fe_port *port,
 		.destination_port = dport,
 		.protocol = basic.key->ip_proto,
 		.ingress = port->source,
-		.llid = port->llid,
-		.mask = port->wifi_id ? RTL_FE_MASK_WIFI_L3 : RTL_FE_MASK_L3,
+		.llid = READ_ONCE(port->llid),
+		.mask = port->source == FE_SOURCE_WIFI ? RTL_FE_MASK_WIFI_L3 :
+							 RTL_FE_MASK_L3,
 	};
 
 	if (data->kind == RTL_FE_RULE_IPV6) {
@@ -2664,6 +2665,13 @@ static int rtl_fe_parse_finish(struct rtl_fe_port *port,
 {
 	struct rtl_fe *fe = port->fe;
 
+	if (port->source == FE_SOURCE_WIFI) {
+		if (!port->wifi_id)
+			return -EOPNOTSUPP;
+		data->key.llid = port->llid;
+		data->key.mask = RTL_FE_MASK_WIFI_L3;
+		data->action.check_mask = data->key.mask;
+	}
 	data->output = rtl_fe_port_find(fe, output);
 	if (!data->output || data->input == data->output)
 		return -EOPNOTSUPP;
@@ -2897,7 +2905,8 @@ static void rtl_fe_rule_key(const struct rtl_fe_rule *data,
 static bool rtl_fe_port_ready(const struct rtl_fe_port *port)
 {
 	return !port->retired && port->bindings && tc_can_offload(port->netdev) &&
-	       (port->source != FE_SOURCE_PON || port->fe->pon_attached);
+	       (port->source != FE_SOURCE_PON || port->fe->pon_attached) &&
+	       (port->source != FE_SOURCE_WIFI || port->wifi_id);
 }
 
 /* Slot number shown in the flows dump: -1 when the flow has no policer. */
@@ -3800,6 +3809,8 @@ static int rtl_fe_block_cb(enum tc_setup_type type, void *type_data, void *priv)
 
 		if (READ_ONCE(port->retired))
 			return -ENODEV;
+		if (port->source == FE_SOURCE_WIFI && !READ_ONCE(port->wifi_id))
+			return -EOPNOTSUPP;
 		if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_META))
 			return -EOPNOTSUPP;
 		flow_rule_match_meta(rule, &meta);
@@ -4108,13 +4119,45 @@ int rtl_fe_add_wifi_port(struct rtl_fe *fe, struct net_device *netdev,
 		port->destination = 16;
 		list_add_tail(&port->list, &fe->ports);
 	}
-	port->wifi_id = id;
-	port->llid = id;
+	WRITE_ONCE(port->wifi_id, id);
+	WRITE_ONCE(port->llid, id);
 	netdev->hw_features |= NETIF_F_HW_TC;
 	netdev->wanted_features |= NETIF_F_HW_TC;
 	netdev->features |= NETIF_F_HW_TC;
 	mutex_unlock(&fe->lock);
 	return 0;
+}
+
+void rtl_fe_detach_wifi_port(struct rtl_fe *fe, struct net_device *netdev)
+{
+	struct rtl_fe_port *port;
+	bool had_peers = false;
+	int ret;
+
+	if (!fe)
+		return;
+
+	mutex_lock(&fe->lock);
+	port = rtl_fe_port_find(fe, netdev);
+	if (port && port->source == FE_SOURCE_WIFI) {
+		struct rtl_fe_wifi_peer *peer;
+
+		list_for_each_entry(peer, &fe->wifi_peers, list) {
+			if (peer->port == port) {
+				had_peers = true;
+				break;
+			}
+		}
+		rtl_fe_wifi_forget_port(fe, port);
+		WRITE_ONCE(port->wifi_id, 0);
+		WRITE_ONCE(port->llid, 0);
+		ret = rtl_fe_flush_locked(fe, port);
+		if (ret)
+			fe->error = ret;
+	}
+	mutex_unlock(&fe->lock);
+	if (had_peers)
+		rtl_fe_mcast_l3_invalidate(fe, false);
 }
 
 int rtl_fe_wifi_peer_route(struct rtl_fe *fe, struct net_device *netdev,

@@ -288,7 +288,8 @@ static bool rtl_fe_mcast_l3_port_ready(const struct rtl_fe_port *port)
 	return port && !port->retired && port->bindings &&
 	       tc_can_offload(port->netdev) &&
 	       netif_running(port->netdev) && netif_carrier_ok(port->netdev) &&
-	       (port->source != FE_SOURCE_PON || port->fe->pon_attached);
+	       (port->source != FE_SOURCE_PON || port->fe->pon_attached) &&
+	       (port->source != FE_SOURCE_WIFI || port->wifi_id);
 }
 
 static struct rtl_fe_mcast_l3_vif *

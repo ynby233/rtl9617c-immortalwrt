@@ -1057,7 +1057,7 @@ new file mode 100644
 index 0000000..36de12f
 --- /dev/null
 +++ b/drivers/net/wireless/realtek/rtw89/wfo.c
-@@ -0,0 +1,3081 @@
+@@ -0,0 +1,3144 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Minimal-invasive runtime registration interface and mac80211/rtw89 ABI
@@ -1067,6 +1067,7 @@ index 0000000..36de12f
 +#include <linux/debugfs.h>
 +#include <linux/etherdevice.h>
 +#include <linux/interrupt.h>
++#include <linux/iopoll.h>
 +#include <linux/list.h>
 +#include <linux/math64.h>
 +#include <linux/module.h>
@@ -1403,8 +1404,40 @@ index 0000000..36de12f
 +	struct rtw89_pci_rx_ring *rx_ring;
 +	const struct rtw89_pci_bd_ram *bd_ram;
 +	struct rtw89_pci_tx_wd *txwd;
-+	u32 clr, stop1, val32;
-+	int i, j;
++	u32 clr, stop1, busy1_mask, val32;
++	int i, j, ret;
++
++	busy1_mask = info->dma_busy1.mask & ~B_AX_CH12_BUSY;
++	if (busy1_mask) {
++		ret = read_poll_timeout(rtw89_read32, val32,
++					!(val32 & busy1_mask),
++					10, 100000, false, rtwdev,
++					info->dma_busy1.addr);
++		if (ret)
++			rtw89_warn(rtwdev,
++				   "WFO host restore TX DMA1 busy (0x%08x)\n",
++				   val32);
++	}
++	if (info->dma_busy2_reg) {
++		ret = read_poll_timeout(rtw89_read32, val32,
++					!(val32 & (B_AX_CH10_BUSY | B_AX_CH11_BUSY)),
++					10, 100000, false, rtwdev,
++					info->dma_busy2_reg);
++		if (ret)
++			rtw89_warn(rtwdev,
++				   "WFO host restore TX DMA2 busy (0x%08x)\n",
++				   val32);
++	}
++	if (info->dma_busy3_reg) {
++		ret = read_poll_timeout(rtw89_read32, val32,
++					!(val32 & (B_AX_RXQ_BUSY | B_AX_RPQ_BUSY)),
++					10, 100000, false, rtwdev,
++					info->dma_busy3_reg);
++		if (ret)
++			rtw89_warn(rtwdev,
++				   "WFO host restore RX DMA busy (0x%08x)\n",
++				   val32);
++	}
 +
 +	clr = B_AX_CLR_ACH0_IDX | B_AX_CLR_ACH1_IDX | B_AX_CLR_ACH2_IDX |
 +	      B_AX_CLR_ACH3_IDX | B_AX_CLR_CH8_IDX | B_AX_CLR_CH9_IDX;
@@ -1417,6 +1450,35 @@ index 0000000..36de12f
 +				  B_AX_CLR_CH10_IDX | B_AX_CLR_CH11_IDX);
 +	rtw89_write32_set(rtwdev, info->rxbd_rwptr_clr_reg,
 +			  B_AX_CLR_RXQ_IDX | B_AX_CLR_RPQ_IDX);
++
++	for (i = 0; i < RTW89_TXCH_NUM; i++) {
++		if (i == RTW89_TXCH_CH12 || (info->tx_dma_ch_mask & BIT(i)))
++			continue;
++		bd_ring = &rtwpci->tx.rings[i].bd_ring;
++		if (!bd_ring->addr.idx)
++			continue;
++		ret = read_poll_timeout(rtw89_read32, val32,
++					!(val32 & 0x3ff03ff),
++					10, 100000, false, rtwdev,
++					bd_ring->addr.idx);
++		if (ret)
++			rtw89_warn(rtwdev,
++				   "WFO host restore TX ch%d idx clear timeout (0x%08x)\n",
++				   i, val32);
++	}
++	for (i = 0; i < RTW89_RXCH_NUM; i++) {
++		bd_ring = &rtwpci->rx.rings[i].bd_ring;
++		if (!bd_ring->addr.idx)
++			continue;
++		ret = read_poll_timeout(rtw89_read32, val32,
++					!(val32 & 0x3ff03ff),
++					10, 100000, false, rtwdev,
++					bd_ring->addr.idx);
++		if (ret)
++			rtw89_warn(rtwdev,
++				   "WFO host restore RX ch%d idx clear timeout (0x%08x)\n",
++				   i, val32);
++	}
 +
 +	spin_lock_bh(&rtwpci->trx_lock);
 +	for (i = 0; i < RTW89_TXCH_NUM; i++) {
@@ -1512,11 +1574,12 @@ index 0000000..36de12f
 +
 +	rtw89_pci_reset_bdram(rtwdev);
 +	stop1 = B_AX_STOP_ACH0 | B_AX_STOP_ACH1 | B_AX_STOP_ACH2 |
-+		B_AX_STOP_ACH3 | B_AX_STOP_CH8 | B_AX_STOP_CH9 |
-+		B_AX_STOP_RPQ | B_AX_STOP_RXQ;
++		B_AX_STOP_ACH3 | B_AX_STOP_CH8 | B_AX_STOP_CH9;
 +	if (info->txbd_rwptr_clr2_reg)
 +		stop1 |= B_AX_STOP_ACH4 | B_AX_STOP_ACH5 |
 +			 B_AX_STOP_ACH6 | B_AX_STOP_ACH7;
++	else
++		stop1 |= B_AX_STOP_RPQ | B_AX_STOP_RXQ;
 +	rtw89_write32_clr(rtwdev, info->dma_stop1.addr, stop1);
 +	rtw89_write32_clr(rtwdev, info->dma_stop2.addr, info->dma_stop2.mask);
 +	rtw89_write32_clr(rtwdev, info->dma_io_stop.addr,

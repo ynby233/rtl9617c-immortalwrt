@@ -1,0 +1,49 @@
+From: crysister <crysister@users.noreply.github.com>
+Subject: [PATCH] wifi: rtw89: use 32-byte stride in rtw89_mac_dmac_tbl_init() for DCTL v1 chips
+
+rtw89_mac_dmac_tbl_init() clears DMAC_TBL entries assuming a 16-byte
+stride (macid << 4, 4 dwords), which only holds for DCTL v0 chips
+(RTL8852A/B/BT/8851B).
+
+On DCTL v1 chips (RTL8852C and RTL8192XB, which use
+rtw89_fw_h2c_dctl_sec_cam_v1), each DMAC_TBL / DCTL entry is 32 bytes
+(8 dwords, w0..w7, stride macid << 5). Writing 16 bytes at
+DMAC_TBL_BASE_ADDR + (macid << 4) when bringing up a new VIF on macid
+corrupts the live DCTL entry of macid / 2:
+- Even macid = 2k zeroes w0..w3 of macid k, wiping hardware CCMP TX PN
+  (AES_IV_L/H) and SEQ0..3 and causing permanent replay drops on PE WFO
+  hardware-IV TX.
+- Odd macid = 2k+1 zeroes w4..w7 of macid k, wiping its DCTL security
+  CAM mappings.
+
+Use a 32-byte stride (macid << 5) and clear all 8 dwords on DCTL v1
+chips, matching the actual hardware table layout.
+
+Signed-off-by: crysister <crysister@users.noreply.github.com>
+
+--- a/drivers/net/wireless/realtek/rtw89/mac.c
++++ b/drivers/net/wireless/realtek/rtw89/mac.c
+@@ -4459,14 +4459,20 @@ fail:
+ static void rtw89_mac_dmac_tbl_init(struct rtw89_dev *rtwdev, u8 macid)
+ {
+ 	struct rtw89_fw_secure *sec = &rtwdev->fw.sec;
+-	u8 i;
++	bool dctl_v1 = rtwdev->chip->ops->h2c_dctl_sec_cam ==
++		       rtw89_fw_h2c_dctl_sec_cam_v1;
++	u32 base;
++	u8 i, nwords;
+ 
+ 	if (rtwdev->chip->chip_gen != RTW89_CHIP_AX || sec->secure_boot)
+ 		return;
+ 
+-	for (i = 0; i < 4; i++) {
++	base = DMAC_TBL_BASE_ADDR + ((u32)macid << (dctl_v1 ? 5 : 4));
++	nwords = dctl_v1 ? 8 : 4;
++
++	for (i = 0; i < nwords; i++) {
+ 		rtw89_write32(rtwdev, R_AX_FILTER_MODEL_ADDR,
+-			      DMAC_TBL_BASE_ADDR + (macid << 4) + (i << 2));
++			      base + (i << 2));
+ 		rtw89_write32(rtwdev, R_AX_INDIR_ACCESS_ENTRY, 0);
+ 	}
+ }

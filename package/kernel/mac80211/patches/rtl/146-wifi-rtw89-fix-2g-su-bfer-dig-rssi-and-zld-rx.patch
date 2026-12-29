@@ -1,0 +1,292 @@
+From: Antigravity <dev@rtl9617c.local>
+Subject: [PATCH] wifi: rtw89: fix 2.4 GHz SU-BFER sounding, DIG rssi_min=0 poisoning, and ZLD RX
+
+Address three verified bugs affecting multi-STA 2.4 GHz (RTL8192XB)
+uplink stability and throughput:
+
+1. AP SU-BFER (patch 136):
+   - Compute NDPA duration from band and bandwidth (400/280 us on 2.4 GHz,
+     350/250/200 us on 5/6 GHz) instead of hardcoding 100 us, which expired
+     mid-CBR on 2.4 GHz 20 MHz and caused direct air collisions with UL data.
+   - Use a 200 ms F2P sounding interval on 2.4 GHz (matching >2x longer
+     coherence time and cutting idle multi-STA sounding airtime 5x) while
+     keeping 40 ms on 5 GHz.
+   - Pause per-STA F2P sounding when a STA enters PS sleep via
+     rtw89_ops_sta_notify() -> su_bfer.refresh_work, and resume on wake.
+
+2. DIG / EDCCA rssi_min = 0 poisoning (phy.c):
+   - __rtw89_phy_stat_rssi_update_iter() previously included idle STAs
+     whose avg_rssi == 0, dragging ch_info->rssi_min to 0 and clamping
+     OFDM/CCK PD lower bounds and EDCCA to minimum on busy 2.4 GHz channels.
+   - Skip uninitialized STAs (rssi_curr == 0) and treat rssi_min == U8_MAX
+     as unlinked fallback in DIG and EDCCA tracking.
+
+3. 0-byte ZLD RX frames (core.c & wfo.c):
+   - Guard hdr->frame_control access in rtw89_core_update_rx_status() on
+     skb->len >= sizeof(hdr->frame_control).
+   - Drop 0-byte Wi-Fi ZLD frames early in rtw89_wfo_host_deliver_rx().
+
+--- a/drivers/net/wireless/realtek/rtw89/core.h
++++ b/drivers/net/wireless/realtek/rtw89/core.h
+@@ -6515,9 +6515,11 @@ struct rtw89_su_bfer_slot {
+ 	bool is_he;
+ 	bool ng16;
+ 	bool sounding_running;
++	bool asleep;
+ 	u8 mac_id;
+ 	u8 mac_idx;
+ 	u8 phy_idx;
++	u8 band;
+ 	u8 bw;
+ 	u8 nc;
+ 	u8 txbf_idx;
+--- a/drivers/net/wireless/realtek/rtw89/mac.h
++++ b/drivers/net/wireless/realtek/rtw89/mac.h
+@@ -1530,6 +1530,9 @@ void rtw89_mac_bf_bfer_disassoc(struct rtw89_dev *rtwdev,
+ 				struct rtw89_sta_link *rtwsta_link);
+ void rtw89_mac_bf_bfer_stop(struct rtw89_dev *rtwdev);
+ void rtw89_mac_bf_bfer_pause(struct rtw89_dev *rtwdev, bool pause);
++void rtw89_mac_bf_bfer_sta_notify(struct rtw89_dev *rtwdev,
++				  struct ieee80211_sta *sta,
++				  bool asleep);
+ void rtw89_mac_bf_bfer_update_sta(struct rtw89_dev *rtwdev,
+ 				  struct rtw89_sta_link *rtwsta_link);
+ void rtw89_mac_bf_bfer_refresh_all(struct rtw89_dev *rtwdev);
+--- a/drivers/net/wireless/realtek/rtw89/mac.c
++++ b/drivers/net/wireless/realtek/rtw89/mac.c
+@@ -7129,12 +7129,30 @@ static int rtw89_mac_bf_set_rxd_zld_en_ax(struct rtw89_dev *rtwdev,
+ 	return 0;
+ }
+ 
++static u16 rtw89_mac_bf_su_ndpa_dur(u8 band, u8 bw)
++{
++	if (band == RTW89_BAND_2G)
++		return bw <= RTW89_CHANNEL_WIDTH_20 ? 400 : 280;
++
++	switch (bw) {
++	case RTW89_CHANNEL_WIDTH_20:
++		return 350;
++	case RTW89_CHANNEL_WIDTH_40:
++		return 250;
++	default:
++		return 200;
++	}
++}
++
++#define RTW89_AP_SU_BFER_PERIOD_2G_MS 200
++
+ static int rtw89_mac_bf_send_su_snd(struct rtw89_dev *rtwdev,
+ 				    const struct rtw89_su_bfer_slot *slot,
+ 				    const u8 *ta, u8 dialog_token, bool start)
+ {
+ 	struct rtw89_h2c_snd_para *para;
+ 	u32 ndpa_d0, ndpa_d1, ndpa_d2;
++	u16 ndpa_dur, period_ms;
+ 	u32 ndp_d1, ndp_d2;
+ 	int ret;
+ 
+@@ -7162,8 +7180,12 @@ static int rtw89_mac_bf_send_su_snd(struct rtw89_dev *rtwdev,
+ 	memset(para->macid, 0xff, sizeof(para->macid));
+ 	para->macid[0] = slot->mac_id;
+ 
++	ndpa_dur = rtw89_mac_bf_su_ndpa_dur(slot->band, slot->bw);
++	period_ms = slot->band == RTW89_BAND_2G ? RTW89_AP_SU_BFER_PERIOD_2G_MS :
++		    RTW89_AP_SU_BFER_PERIOD_MS;
++
+ 	para->ndpa_fc = cpu_to_le16(RTW89_H2C_SND_NDPA_FC);
+-	para->ndpa_dur = cpu_to_le16(100);
++	para->ndpa_dur = cpu_to_le16(ndpa_dur);
+ 	ether_addr_copy(para->ndpa_ra, slot->addr);
+ 	ether_addr_copy(para->ndpa_ta, ta);
+ 	para->ndpa_dialog = le32_encode_bits(slot->is_he ? 1 : 0,
+@@ -7183,7 +7205,7 @@ static int rtw89_mac_bf_send_su_snd(struct rtw89_dev *rtwdev,
+ 
+ 		para->he_sta_info[0] = cpu_to_le32(he_sta);
+ 		ndpa_d0 = u32_encode_bits(21, RTW89_H2C_SND_WD_D0_PKTSIZE_MASK) |
+-			  u32_encode_bits(100, RTW89_H2C_SND_WD_D0_NDPA_DUR_MASK);
++			  u32_encode_bits(ndpa_dur, RTW89_H2C_SND_WD_D0_NDPA_DUR_MASK);
+ 		ndpa_d2 = RTW89_H2C_SND_WD_D2_HE_NDPA;
+ 		ndp_d1 = u32_encode_bits(RTW89_HW_RATE_HE_NSS2_MCS0,
+ 					 RTW89_H2C_SND_WD_D1_DATARATE_MASK) |
+@@ -7200,7 +7222,7 @@ static int rtw89_mac_bf_send_su_snd(struct rtw89_dev *rtwdev,
+ 
+ 		para->vht_sta_info[0] = cpu_to_le16(vht_sta);
+ 		ndpa_d0 = u32_encode_bits(19, RTW89_H2C_SND_WD_D0_PKTSIZE_MASK) |
+-			  u32_encode_bits(100, RTW89_H2C_SND_WD_D0_NDPA_DUR_MASK);
++			  u32_encode_bits(ndpa_dur, RTW89_H2C_SND_WD_D0_NDPA_DUR_MASK);
+ 		ndpa_d2 = RTW89_H2C_SND_WD_D2_VHT_NDPA;
+ 		ndp_d1 = u32_encode_bits(RTW89_HW_RATE_VHT_NSS2_MCS0,
+ 					 RTW89_H2C_SND_WD_D1_DATARATE_MASK) |
+@@ -7224,7 +7246,7 @@ static int rtw89_mac_bf_send_su_snd(struct rtw89_dev *rtwdev,
+ 
+ 	para->f2p_type = RTW89_H2C_SND_F2P_TYPE_ADD;
+ 	para->f2p_idx = slot->f2p_idx;
+-	para->f2p_period = cpu_to_le16(RTW89_AP_SU_BFER_PERIOD_MS);
++	para->f2p_period = cpu_to_le16(period_ms);
+ 	para->f2p_ctrl = le32_encode_bits(BIT(slot->txbf_idx),
+ 					  RTW89_H2C_SND_F2P_CTRL_BMAP_MASK) |
+ 			 cpu_to_le32(RTW89_H2C_SND_F2P_CTRL_SND_EN);
+@@ -7311,9 +7333,11 @@ static void rtw89_mac_bf_bfer_assoc_ax(struct rtw89_dev *rtwdev,
+ 
+ 	slot->is_he = is_he;
+ 	slot->ng16 = ng16;
++	WRITE_ONCE(slot->asleep, false);
+ 	slot->mac_id = rtwsta_link->mac_id;
+ 	slot->mac_idx = mac_idx;
+ 	slot->phy_idx = rtwvif_link->phy_idx;
++	slot->band = chan->band_type;
+ 	slot->bw = bw;
+ 	slot->nc = nc;
+ 	slot->txbf_idx = slot_idx;
+@@ -7521,7 +7545,7 @@ void rtw89_mac_bf_bfer_pause(struct rtw89_dev *rtwdev, bool pause)
+ 		u8 phy_idx, token;
+ 		int ret;
+ 
+-		if (!slot->active || slot->sounding_running)
++		if (!slot->active || slot->sounding_running || READ_ONCE(slot->asleep))
+ 			continue;
+ 
+ 		phy_idx = slot->phy_idx < RTW89_PHY_NUM ?
+@@ -7531,6 +7555,7 @@ void rtw89_mac_bf_bfer_pause(struct rtw89_dev *rtwdev, bool pause)
+ 			u8 max_bw = min_t(u8, chan->band_width,
+ 					  RTW89_CHANNEL_WIDTH_160);
+ 
++			slot->band = chan->band_type;
+ 			if (slot->bw > max_bw)
+ 				slot->bw = max_bw;
+ 		}
+@@ -7564,6 +7589,34 @@ void rtw89_mac_bf_bfer_pause(struct rtw89_dev *rtwdev, bool pause)
+ }
+ EXPORT_SYMBOL(rtw89_mac_bf_bfer_pause);
+ 
++void rtw89_mac_bf_bfer_sta_notify(struct rtw89_dev *rtwdev,
++				  struct ieee80211_sta *sta,
++				  bool asleep)
++{
++	struct rtw89_su_bfer_info *bfer = &rtwdev->su_bfer;
++	struct rtw89_sta *rtwsta;
++	u8 mac_id;
++	int i;
++
++	if (!sta || !READ_ONCE(bfer->active_cnt) ||
++	    !test_bit(RTW89_FLAG_RUNNING, rtwdev->flags))
++		return;
++
++	rtwsta = sta_to_rtwsta(sta);
++	mac_id = rtw89_sta_get_main_macid(rtwsta);
++
++	for (i = 0; i < RTW89_AP_SU_BFER_MAX_SLOTS; i++) {
++		if (bfer->slots[i].active && bfer->slots[i].mac_id == mac_id) {
++			if (READ_ONCE(bfer->slots[i].asleep) != asleep) {
++				WRITE_ONCE(bfer->slots[i].asleep, asleep);
++				wiphy_work_queue(rtwdev->hw->wiphy,
++						 &bfer->refresh_work);
++			}
++			break;
++		}
++	}
++}
++
+ static void __rtw89_mac_bf_bfer_update_sta(struct rtw89_dev *rtwdev,
+ 					   struct rtw89_sta_link *rtwsta_link,
+ 					   bool force)
+@@ -7604,6 +7655,14 @@ static void __rtw89_mac_bf_bfer_update_sta(struct rtw89_dev *rtwdev,
+ 	if (!slot)
+ 		return;
+ 
++	if (READ_ONCE(slot->asleep)) {
++		if (slot->sounding_running) {
++			rtw89_mac_bf_send_su_snd(rtwdev, slot, NULL, 0, false);
++			slot->sounding_running = false;
++		}
++		return;
++	}
++
+ 	rcu_read_lock();
+ 	link_sta = rtw89_sta_rcu_dereference_link(rtwsta_link, false);
+ 	if (link_sta) {
+@@ -7617,8 +7676,9 @@ static void __rtw89_mac_bf_bfer_update_sta(struct rtw89_dev *rtwdev,
+ 	nc = min_t(u8, min_t(u8, rx_nss, rtwdev->hal.tx_nss), 2) - 1;
+ 	csi_buf_idx = rtw89_mac_bf_csi_buf_idx(slot_idx, bw);
+ 
+-	if (!force && slot->bw == bw && slot->nc == nc &&
+-	    slot->csi_buf_idx == csi_buf_idx && slot->sounding_running)
++	if (!force && slot->band == chan->band_type && slot->bw == bw &&
++	    slot->nc == nc && slot->csi_buf_idx == csi_buf_idx &&
++	    slot->sounding_running)
+ 		return;
+ 
+ 	if (slot->sounding_running) {
+@@ -7628,6 +7688,7 @@ static void __rtw89_mac_bf_bfer_update_sta(struct rtw89_dev *rtwdev,
+ 
+ 	slot->mac_idx = rtwvif_link->mac_idx;
+ 	slot->phy_idx = rtwvif_link->phy_idx;
++	slot->band = chan->band_type;
+ 	slot->bw = bw;
+ 	slot->nc = nc;
+ 	slot->csi_buf_idx = csi_buf_idx;
+--- a/drivers/net/wireless/realtek/rtw89/mac80211.c
++++ b/drivers/net/wireless/realtek/rtw89/mac80211.c
+@@ -1360,6 +1360,7 @@ static void rtw89_ops_sta_notify(struct ieee80211_hw *hw,
+ 	struct rtw89_dev *rtwdev = hw->priv;
+ 
+ 	rtw89_wfo_sta_notify(rtwdev, vif, sta, cmd == STA_NOTIFY_SLEEP);
++	rtw89_mac_bf_bfer_sta_notify(rtwdev, sta, cmd == STA_NOTIFY_SLEEP);
+ }
+ 
+ static void rtw89_ops_sta_set_4addr(struct ieee80211_hw *hw,
+--- a/drivers/net/wireless/realtek/rtw89/phy.c
++++ b/drivers/net/wireless/realtek/rtw89/phy.c
+@@ -6699,6 +6699,9 @@ void __rtw89_phy_stat_rssi_update_iter(struct rtw89_sta_link *rtwsta_link,
+ 	unsigned long rssi_curr;
+ 
+ 	rssi_curr = ewma_rssi_read(&rtwsta_link->avg_rssi);
++	if (!rssi_curr)
++		return;
++
+ 	bb = rtw89_get_bb_ctx(rtwdev, rtwvif_link->phy_idx);
+ 	ch_info = &bb->ch_info;
+ 
+@@ -8439,7 +8442,7 @@ static void rtw89_phy_dig_update_rssi_info(struct rtw89_dev *rtwdev,
+ 	struct rtw89_dig_info *dig = &bb->dig;
+ 	bool is_linked = rtwdev->total_sta_assoc > 0;
+ 
+-	if (is_linked) {
++	if (is_linked && ch_info->rssi_min != U8_MAX) {
+ 		dig->igi_rssi = ch_info->rssi_min >> 1;
+ 		if (rtw89_phy_is_ap_mode(rtwdev))
+ 			dig->igi_rssi = min_t(u8, dig->igi_rssi, 58);
+@@ -9976,7 +9979,7 @@ static u8 rtw89_phy_edcca_get_thre_by_rssi(struct rtw89_dev *rtwdev,
+ 	u8 rssi_min = ch_info->rssi_min >> 1;
+ 	u8 edcca_thre;
+ 
+-	if (!is_linked) {
++	if (!is_linked || ch_info->rssi_min == U8_MAX) {
+ 		edcca_thre = EDCCA_MAX;
+ 	} else {
+ 		edcca_thre = rssi_min - RSSI_UNIT_CONVER + EDCCA_UNIT_CONVER -
+--- a/drivers/net/wireless/realtek/rtw89/core.c
++++ b/drivers/net/wireless/realtek/rtw89/core.c
+@@ -4806,8 +4806,9 @@ static void rtw89_core_update_rx_status(struct rtw89_dev *rtwdev,
+ 	rx_status->freq = chandef->chan->center_freq;
+ 	rx_status->band = chandef->chan->band;
+ 
+-	if (ieee80211_is_beacon(hdr->frame_control) ||
+-	    ieee80211_is_probe_resp(hdr->frame_control))
++	if (skb->len >= sizeof(hdr->frame_control) &&
++	    (ieee80211_is_beacon(hdr->frame_control) ||
++	     ieee80211_is_probe_resp(hdr->frame_control)))
+ 		rx_status->boottime_ns = ktime_get_boottime_ns();
+ 
+ 	if (rtwdev->scanning &&
+--- a/drivers/net/wireless/realtek/rtw89/wfo.c
++++ b/drivers/net/wireless/realtek/rtw89/wfo.c
+@@ -1182,6 +1182,8 @@ static int rtw89_wfo_host_deliver_rx(void *host_ctx, const u8 *buf,
+ 		meta->is_wifi = true;
+ 		meta->macid = desc_info.mac_id;
+ 		meta->pkt_size = desc_info.pkt_size;
++		if (!desc_info.pkt_size)
++			return 0;
+ 		if (desc_info.pkt_size >= 24) {
+ 			const struct ieee80211_hdr *hdr = (const void *)frame;
+ 			__le16 fc = hdr->frame_control;
