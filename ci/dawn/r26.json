@@ -1,0 +1,104 @@
+{
+  "feeds": {
+    "packages": [
+      "https://github.com/immortalwrt/packages.git",
+      "4581e7cea0c3d78454df6ec1e860953bb4f857af"
+    ],
+    "luci": [
+      "https://github.com/immortalwrt/luci.git",
+      "6839c87b4da0e8274ab6c0948e688c26447c1547"
+    ],
+    "routing": [
+      "https://github.com/openwrt/routing.git",
+      "ea8633da9c461a9bdc62a0323439d31180762e03"
+    ],
+    "telephony": [
+      "https://github.com/openwrt/telephony.git",
+      "06feffc2c154993f555b43756ef7db6dd7e58225"
+    ],
+    "video": [
+      "https://github.com/openwrt/video.git",
+      "cad79c97f6aa54949a9a5846a8fb69924bc034e8"
+    ],
+    "rtl9617c": [
+      "https://github.com/crysister/rtl9617c-packages.git",
+      "b136438dd78605779d085fcec04ab7b18d468c20"
+    ],
+    "rtl9617c_toys": [
+      "https://github.com/crysister/rtl9617c-toys.git",
+      "c99f6fc2483d2eeb0ddbe014b9391a733682df81"
+    ]
+  },
+  "components": {
+    "luci-app-rtl9617c-pon": {
+      "url": "https://github.com/crysister/luci-app-rtl9617c-pon.git",
+      "baseline": "8999b2bcac3d46d00c9f342ed78190c49b98b21a",
+      "sha": "8999b2bcac3d46d00c9f342ed78190c49b98b21a"
+    },
+    "luci-app-rtl9617c-qos": {
+      "url": "https://github.com/crysister/luci-app-rtl9617c-qos.git",
+      "baseline": "908d78bd60368a6cba250384c5ef7eb22071d8b8",
+      "sha": "908d78bd60368a6cba250384c5ef7eb22071d8b8"
+    },
+    "rtl9617c-pon-control": {
+      "url": "https://github.com/crysister/rtl9617c-pon-control.git",
+      "baseline": "2d7f04f8e3d0de1b4ec508191bea1f07c7877cef",
+      "sha": "2d7f04f8e3d0de1b4ec508191bea1f07c7877cef"
+    },
+    "rtl9617c-pe-offload": {
+      "url": "https://github.com/crysister/rtl9617c-pe-offload.git",
+      "baseline": "dfb6223f6190a0f3c726a0526e633a05ac8e31a8",
+      "sha": "dfb6223f6190a0f3c726a0526e633a05ac8e31a8"
+    },
+    "luci-app-rtl9617c-pe": {
+      "url": "https://github.com/crysister/luci-app-rtl9617c-pe.git",
+      "baseline": "42fac03ba971bdb6afad0ad54c935205d438aa0e",
+      "sha": "42fac03ba971bdb6afad0ad54c935205d438aa0e"
+    },
+    "luci-app-rtl9617c-qos-v2": {
+      "url": "https://github.com/crysister/luci-app-rtl9617c-qos-v2.git",
+      "baseline": "190112a2657c8c290eb17228fff0aedd2201de20",
+      "sha": "190112a2657c8c290eb17228fff0aedd2201de20"
+    },
+    "rtl9617c-wfo": {
+      "url": "https://github.com/crysister/rtl9617c-wfo.git",
+      "baseline": "5c6f4573b27541b353675f8d48f9d26eb1cd6596",
+      "sha": "5c6f4573b27541b353675f8d48f9d26eb1cd6596"
+    },
+    "openwrt-fttr": {
+      "url": "https://github.com/crysister/openwrt-fttr.git",
+      "baseline": "f5a8108634352665ffe51391b5104142303e925e",
+      "sha": "f5a8108634352665ffe51391b5104142303e925e"
+    },
+    "luci-app-fttr": {
+      "url": "https://github.com/crysister/luci-app-rtl9617c-fttr.git",
+      "baseline": "03255dfb49dac333a4d4e902fb0f532ba663335c",
+      "sha": "03255dfb49dac333a4d4e902fb0f532ba663335c"
+    },
+    "rtl9617c-fxs": {
+      "url": "https://github.com/crysister/rtl9617c-fxs.git",
+      "baseline": "1f995551389b41977a4453e193170bc948d6a406",
+      "sha": "1f995551389b41977a4453e193170bc948d6a406"
+    },
+    "luci-app-rtl9617c-iptv-v2": {
+      "url": "https://github.com/crysister/luci-app-rtl9617c-iptv-v2.git",
+      "baseline": "ba106eef9f82aa16765f20c7fda9144275cf1f5d",
+      "sha": "ba106eef9f82aa16765f20c7fda9144275cf1f5d"
+    },
+    "luci-app-rtl9617c-multiwan": {
+      "url": "https://github.com/crysister/luci-app-rtl9617c-multiwan.git",
+      "baseline": "0ed400a1bffcfe363ecd4ca6173646a17fb83f03",
+      "sha": "0ed400a1bffcfe363ecd4ca6173646a17fb83f03"
+    }
+  },
+  "wfo": "5c6f4573b27541b353675f8d48f9d26eb1cd6596",
+  "baseline_wfo": "5c6f4573b27541b353675f8d48f9d26eb1cd6596",
+  "fttr": "f5a8108634352665ffe51391b5104142303e925e",
+  "packages": "crysister/rtl9617c-packages",
+  "source": "0abbc593dccca250b53459a0e4b02d8b04cb728e",
+  "branch": "personal",
+  "config": "personal",
+  "tag": "20261229-2051",
+  "ci": "14249dc94a9967f6f13d45eb160d84f775df46e5",
+  "fingerprint": "c8012fd30017b8128ebd3c1e2fd48fe8026776bb33f92896a4114b6d14b2d9fe"
+}

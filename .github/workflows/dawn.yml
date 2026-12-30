@@ -1,0 +1,107 @@
+name: DAWN APK pair
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 130
+    strategy:
+      fail-fast: false
+      matrix:
+        reason: [8, 2]
+    env:
+      REASON: ${{ matrix.reason }}
+      DEVICE: all
+      CHANNEL: Personal
+      MODE: image
+      TYF_STAMP: '20261229-2051'
+    steps:
+      - uses: actions/checkout@v6
+        with: {persist-credentials: false}
+      - id: pin
+        run: |
+          echo "source=$(jq -r .source ci/dawn/r26.json)" >> "$GITHUB_OUTPUT"
+          echo "PLAN=$(jq -c . ci/dawn/r26.json)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ steps.pin.outputs.source }}
+          path: src
+          persist-credentials: false
+      - name: Resolve the personal r26 toolchain
+        run: |
+          apt_opts=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Acquire::Retries=4)
+          sudo apt-get "${apt_opts[@]}" update -qq
+          sudo apt-get "${apt_opts[@]}" install -qq -y --no-install-recommends build-essential clang lld llvm dwarves libssl-dev libelf-dev bc flex bison gawk gettext git subversion python3 python3-setuptools rsync unzip zip zstd dos2unix ccache qemu-utils file wget curl libncurses-dev xz-utils libgmp-dev libmpc-dev libmpfr-dev
+          bash ci/build.sh config
+      - id: keys
+        run: bash ci/cache.sh keys
+      - id: tc
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            src/staging_dir/host
+            src/build_dir/host
+            src/staging_dir/toolchain-*
+            src/build_dir/toolchain-*
+          key: ${{ steps.keys.outputs.tc }}
+      - id: host
+        if: steps.tc.outputs.cache-hit == 'true'
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            src/staging_dir/hostpkg
+            src/build_dir/hostpkg
+          key: ${{ steps.keys.outputs.host }}
+      - uses: actions/cache/restore@v5
+        with:
+          path: src/dl
+          key: ${{ steps.keys.outputs.dl }}
+      - name: Compile only DAWN and required dependencies
+        env:
+          TC_HIT: ${{ steps.tc.outputs.cache-hit }}
+          HOST_HIT: ${{ steps.host.outputs.cache-hit }}
+        run: |
+          bash ci/cache.sh restore
+          bash ci/dawn/build.sh
+      - uses: actions/upload-artifact@v6
+        with:
+          name: intermediate-${{ matrix.reason }}
+          path: intermediate/
+          retention-days: 1
+          if-no-files-found: error
+  sign:
+    runs-on: ubuntu-24.04
+    needs: build
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: intermediate-*
+          merge-multiple: true
+          path: build
+      - name: Sign both packages with a single build key
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x build/apk
+          mkdir pair
+          key="$RUNNER_TEMP/private-key.pem"
+          trap 'rm -f "$key"' EXIT
+          (umask 077; openssl ecparam -name prime256v1 -genkey -noout -out "$key")
+          openssl ec -in "$key" -pubout > pair/public-key.pem
+          for reason in 8 2; do
+            pkg=(build/dawn-*-r${reason}.apk)
+            test "${#pkg[@]}" = 1 && test -s "${pkg[0]}"
+            cp "${pkg[0]}" pair/
+          done
+          build/apk adbsign --reset-signatures --sign "$key" pair/*.apk
+          build/apk --keys-dir "$PWD/pair" verify pair/*.apk
+          diff -u build/deps-2 build/deps-8
+          cp build/deps-8 pair/dependencies.txt
+          (cd pair && sha256sum *.apk public-key.pem dependencies.txt | tee SHA256SUMS)
+      - uses: actions/upload-artifact@v6
+        with:
+          name: DAWN-r26-reasons-8-2
+          path: pair/
+          if-no-files-found: error
