@@ -126,7 +126,9 @@ fi
 
 if [ "${OPT_MOSDNS:-false}" = "true" ]; then
   echo "--- 插件: MosDNS ---"
+  enable_pkg mosdns
   enable_pkg luci-app-mosdns
+  enable_pkg geo2txt
 fi
 
 if [ "${OPT_LUCKY:-false}" = "true" ]; then
