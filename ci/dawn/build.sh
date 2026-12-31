@@ -26,11 +26,24 @@ compile() {
     fi
 }
 compile tools/install
+# A tools stamp can survive in the firmware cache without libtool's aclocal macros.
+libtool_ready() {
+    local macro
+    for macro in libtool ltoptions ltsugar ltversion 'lt~obsolete'; do
+        test -s "staging_dir/host/share/aclocal/$macro.m4" || { echo "Missing $macro.m4"; return 1; }
+    done
+}
+if ! libtool_ready; then
+    compile tools/libtool/clean
+    compile tools/libtool/compile
+    libtool_ready
+fi
 compile toolchain/install
 compile package/system/apk/host/compile
 # Some targets sign dependency packages before the package index target runs.
 (umask 077; staging_dir/host/bin/openssl ecparam -name prime256v1 -genkey -noout -out private-key.pem)
 staging_dir/host/bin/openssl ec -in private-key.pem -pubout > public-key.pem
+libtool_ready
 compile package/feeds/packages/dawn/prepare
 compile package/feeds/packages/dawn/compile
 out="$root/intermediate"
