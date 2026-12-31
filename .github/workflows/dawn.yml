@@ -85,7 +85,7 @@ jobs:
         run: |
           set -euo pipefail
           chmod +x build/apk
-          mkdir pair
+          mkdir pair builder-keys
           key="$RUNNER_TEMP/private-key.pem"
           trap 'rm -f "$key"' EXIT
           (umask 077; openssl ecparam -name prime256v1 -genkey -noout -out "$key")
@@ -93,9 +93,11 @@ jobs:
           for reason in 8 2; do
             pkg=(build/dawn-*-r${reason}.apk)
             test "${#pkg[@]}" = 1 && test -s "${pkg[0]}"
+            cp "build/builder-$reason.pem" builder-keys/
             cp "${pkg[0]}" pair/
           done
-          build/apk adbsign --reset-signatures --sign "$key" pair/*.apk
+          build/apk --keys-dir "$PWD/builder-keys" verify pair/*.apk
+          build/apk --keys-dir "$PWD/builder-keys" adbsign --reset-signatures --sign "$key" pair/*.apk
           build/apk --keys-dir "$PWD/pair" verify pair/*.apk
           diff -u build/deps-2 build/deps-8
           cp build/deps-8 pair/dependencies.txt

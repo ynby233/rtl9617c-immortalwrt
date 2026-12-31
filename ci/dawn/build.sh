@@ -54,6 +54,7 @@ cp "${files[0]}" "$out/"
 apk=staging_dir/host/bin/apk
 mkdir -p tmp/dawn-keys tmp/dawn-test
 cp public-key.pem tmp/dawn-keys/
+cp public-key.pem "$out/builder-$REASON.pem"
 "$apk" --keys-dir "$PWD/tmp/dawn-keys" verify "$out/"*.apk
 "$apk" --keys-dir "$PWD/tmp/dawn-keys" extract --destination tmp/dawn-test "$out/"*.apk
 binary=tmp/dawn-test/usr/sbin/dawn
