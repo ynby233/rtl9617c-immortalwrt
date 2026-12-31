@@ -17,7 +17,13 @@ grep -qx 'CONFIG_PACKAGE_dawn=m' .config
 grep -qx 'CONFIG_SIGN_EACH_PACKAGE=y' .config
 jobs=$(nproc)
 compile() {
-    make -j"$jobs" "$@" V=s > "$root/build.log" 2>&1 || { tail -100 "$root/build.log"; exit 1; }
+    local log="$root/build.log"
+    echo "Building $*"
+    if ! make -j"$jobs" "$@" V=s > "$log" 2>&1; then
+        grep -m 12 -B 10 -A 4 -Ei '(^FAILED:|: (fatal )?error:|^ERROR:|^make(\[[0-9]+\])?: \*\*\*|hash mismatch|hunk .*failed|undefined reference|cannot find|no such file)' "$log" || true
+        tail -30 "$log"
+        return 1
+    fi
 }
 compile tools/install
 compile toolchain/install
@@ -25,6 +31,7 @@ compile package/system/apk/host/compile
 # Some targets sign dependency packages before the package index target runs.
 (umask 077; staging_dir/host/bin/openssl ecparam -name prime256v1 -genkey -noout -out private-key.pem)
 staging_dir/host/bin/openssl ec -in private-key.pem -pubout > public-key.pem
+compile package/feeds/packages/dawn/prepare
 compile package/feeds/packages/dawn/compile
 out="$root/intermediate"
 mkdir -p "$out"
