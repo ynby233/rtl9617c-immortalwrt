@@ -71,7 +71,7 @@ jobs:
           path: intermediate/
           retention-days: 1
           if-no-files-found: error
-  sign:
+  verify:
     runs-on: ubuntu-24.04
     needs: build
     steps:
@@ -80,28 +80,23 @@ jobs:
           pattern: intermediate-*
           merge-multiple: true
           path: build
-      - name: Sign both packages with a single build key
+      - name: Verify original signatures separately and archive
         shell: bash
         run: |
           set -euo pipefail
           chmod +x build/apk
-          mkdir pair builder-keys
-          key="$RUNNER_TEMP/private-key.pem"
-          trap 'rm -f "$key"' EXIT
-          (umask 077; openssl ecparam -name prime256v1 -genkey -noout -out "$key")
-          openssl ec -in "$key" -pubout > pair/public-key.pem
+          diff -u build/deps-2 build/deps-8
           for reason in 8 2; do
             pkg=(build/dawn-*-r${reason}.apk)
             test "${#pkg[@]}" = 1 && test -s "${pkg[0]}"
-            cp "build/builder-$reason.pem" builder-keys/
-            cp "${pkg[0]}" pair/
+            out="pair/reason-$reason"
+            mkdir -p "$out/keys"
+            cp "build/builder-$reason.pem" "$out/keys/"
+            cp "${pkg[0]}" "$out/"
+            build/apk --keys-dir "$PWD/$out/keys" verify "$out/"*.apk
+            (cd "$out" && sha256sum *.apk keys/*.pem | tee SHA256SUMS)
           done
-          build/apk --keys-dir "$PWD/builder-keys" verify pair/*.apk
-          build/apk --keys-dir "$PWD/builder-keys" adbsign --reset-signatures --sign "$key" pair/*.apk
-          build/apk --keys-dir "$PWD/pair" verify pair/*.apk
-          diff -u build/deps-2 build/deps-8
           cp build/deps-8 pair/dependencies.txt
-          (cd pair && sha256sum *.apk public-key.pem dependencies.txt | tee SHA256SUMS)
       - uses: actions/upload-artifact@v6
         with:
           name: DAWN-r26-reasons-8-2
