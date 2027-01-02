@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       run_id:
-        description: Original six-image build run ID with a failed release job
+        description: Original eight-image build run ID with a failed release job
         required: true
         type: string
 permissions:

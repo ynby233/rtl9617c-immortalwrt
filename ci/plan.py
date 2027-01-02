@@ -9,6 +9,8 @@ import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from index import BOARDS, CHANNELS, OLT_BOARDS
+
 
 def api(path):
     return json.loads(subprocess.check_output(['gh', 'api', 'repos/' + path]))
@@ -21,21 +23,21 @@ def plan(env):
     batch = src == 'release'
     if not re.fullmatch(r'release|master|personal|(?:experimental|fix)/[A-Za-z0-9_-]+|wfo/experimental/[A-Za-z0-9_-]+', src):
         raise ValueError('Invalid source')
-    if dev not in ('asic','fpga','pt1570-h10-ct','both','all') or kind not in ('image','wifi','wfo','pe','fttr'):
+    if dev not in (*BOARDS,'both','all') or kind not in ('image','wifi','wfo','pe','fttr'):
         raise ValueError('Invalid target')
     if dev == 'all' and (src not in ('personal','master') or kind != 'image' or revision):
         raise ValueError('all requires a current personal or master image build')
-    if kind == 'fttr' and (dev == 'pt1570-h10-ct' or src.startswith('wfo/')):
+    if kind == 'fttr' and (dev not in (*OLT_BOARDS,'both') or src.startswith('wfo/')):
         raise ValueError('FTTR requires a TYFZA1 firmware source')
     if batch and (dev != 'both' or kind != 'image' or revision):
-        raise ValueError('A release requires all three boards, mode=image and no revision override')
+        raise ValueError('A release requires all boards, mode=image and no revision override')
     if revision and not re.fullmatch('[a-f0-9]{40}', revision):
         raise ValueError('Use a full revision hash')
     run = api(f"{repo}/actions/runs/{env['GITHUB_RUN_ID']}")
     created = datetime.fromisoformat(run['created_at'].replace('Z','+00:00')).astimezone(timezone(timedelta(hours=8)))
     stamp = created.strftime('%Y%m%d-%H%M')
     tag = stamp
-    targets = ['asic','fpga','pt1570-h10-ct'] if batch or dev == 'all' else ['asic','fpga'] if dev == 'both' else [dev]
+    targets = BOARDS if batch or dev == 'all' else OLT_BOARDS if dev == 'both' else [dev]
     wfo_only = src.startswith('wfo/')
     channels = ['master','personal'] if batch else ['master' if wfo_only else src]
     refs = {k:api(f'{repo}/commits/{revision or k}')['sha'] for k in channels}
@@ -110,7 +112,7 @@ def plan(env):
             previous=json.loads(base64.b64decode(api(f'{repo}/contents/batch.json?ref=updates')['content']))
             if previous['fingerprint']==ident and env['GITHUB_EVENT_NAME']=='schedule':
                 releases=api(f'{repo}/releases?per_page=30')
-                skip=any(r['tag_name']==previous['tag'] and not r['draft'] and not r['prerelease'] and len([a for a in r['assets'] if a['state']=='uploaded' and a['name'].endswith('.itb')])==6 for r in releases)
+                skip=any(r['tag_name']==previous['tag'] and not r['draft'] and not r['prerelease'] and len([a for a in r['assets'] if a['state']=='uploaded' and a['name'].endswith('.itb')])==len(BOARDS)*len(CHANNELS) for r in releases)
     plans={}; matrix=[]
     for branch,sha in refs.items():
         channel='Experiment' if wfo_only else 'Personal' if branch=='personal' else 'Upstream' if branch=='master' else 'Experiment'

@@ -4,11 +4,11 @@ on:
     inputs:
       profiles:
         type: boolean
-        description: Resolve both channels and validate all three board profiles without compiling firmware
+        description: Resolve both channels and validate all four board profiles without compiling firmware
         default: false
       run_id:
         type: string
-        description: Completed six-image build ID (empty to lint only)
+        description: Completed eight-image build ID (empty to lint only)
         required: false
 permissions:
   actions: read

@@ -10,6 +10,7 @@ case "$DEVICE" in
   fpga) board=tianyi_tyfza1_4ge; family=tyfza1 ;;
   asic|both|all) board=tianyi_tyfza1_4ge_asic; family=tyfza1 ;;
   pt1570-h10-ct) board=youhua_pt1570_h10_ct_2p5g; family=pt1570 ;;
+  tyfca1) board=tianyi_tyfca1_2p5g; family=tyfca1 ;;
   *) echo "unsupported device $DEVICE" >&2; exit 2 ;;
 esac
 out="$root/out/$DEVICE"
@@ -23,6 +24,9 @@ platform="target/linux/$target"
 pe=feeds/rtl9617c/rtl9617c-wfo
 fttr=feeds/rtl9617c/openwrt-fttr
 required=(kmod-rtl9617c-wfo rtl9617c-wfo-firmware wpad-mbedtls luci)
+if [[ $family == tyfca1 ]]; then
+  required+=(rtl9617c-pon-control rtl9617c-pe-offload kmod-rtw89-8852ce kmod-rtw89-8192xbe)
+fi
 if [[ $CHANNEL == Personal ]]; then
   required+=(luci-app-tyf-update luci-theme-argon iperf3 htop tcpdump-mini)
   if [[ $family == tyfza1 ]]; then required+=(openwrt-fttr kmod-tyfza1-cane-fpga); fi
@@ -106,7 +110,10 @@ RUST
   sed -i '/^[[:space:]]*export CCACHE_NOCOMPRESS[[:space:]]*:=/d' rules.mk
   ./scripts/feeds install -a
   sed "s/^CONFIG_TARGET_taurus/CONFIG_TARGET_$target/" "$root/ci/common.config" > .config
-  if [[ $family == pt1570 ]]; then
+  if [[ $family == tyfca1 ]]; then
+    sed -i '/^CONFIG_PACKAGE_luci-app-rtl9617c-fxs=/d' .config
+  fi
+  if [[ $family != tyfza1 ]]; then
     sed -i '/^CONFIG_PACKAGE_luci-app-fttr=/d' .config
     printf '# CONFIG_PACKAGE_%s is not set\n' luci-app-fttr openwrt-fttr kmod-tyfza1-cane-fpga >> .config
   fi
@@ -184,9 +191,9 @@ RUST
     echo '::error::Unexpected source build of LLVM or Rust'; exit 1
   fi
   grep -qx "$profile" .config
-  if [[ $family == pt1570 ]]; then
+  if [[ $family != tyfza1 ]]; then
     if grep -Eq '^CONFIG_PACKAGE_(luci-app-fttr|openwrt-fttr|kmod-tyfza1-cane-fpga)=y' .config; then
-      echo '::error::Unexpected TYFZA1 FTTR on Youhua'; exit 1
+      echo "::error::Unexpected TYFZA1 FTTR on $DEVICE"; exit 1
     fi
   elif [[ $CHANNEL == Personal ]]; then
     grep -qx 'CONFIG_FTTR_PLATFORM_TIANYI_TYFZA1=y' .config
@@ -236,7 +243,7 @@ if [[ $MODE == image ]]; then
   fi
   if [[ $DEVICE == all || $DEVICE == both ]]; then
     python3 "$root/ci/profiles.py" collect "${required[@]}"
-    for dir in "$root"/out/{asic,fpga,pt1570-h10-ct}; do
+    for dir in "$root"/out/{asic,fpga,pt1570-h10-ct,tyfca1}; do
       [[ -d $dir ]] || continue
       (cd "$dir"; find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
     done
@@ -249,6 +256,13 @@ if [[ $MODE == image ]]; then
   [[ ${#upgrade[@]} == 1 && ${#recovery[@]} == 1 ]] || { ls -l "$folder"; exit 1; }
   name="TYFZA1-4GE-$TYF_STAMP-$CHANNEL-${DEVICE^^}"
   if [[ $family == pt1570 ]]; then name="PT1570-H10-CT-2.5G-$TYF_STAMP-$CHANNEL"; fi
+  if [[ $family == tyfca1 ]]; then
+    name="TYFCA1-2.5G-$TYF_STAMP-$CHANNEL"
+    jq -e '.profiles.tianyi_tyfca1_2p5g.supported_devices == ["tianyi,tyfca1-2p5g"]' "$folder/profiles.json"
+    if grep -Eq '^(kmod-rtl9617c-fxs|rtl9617c-fxs-tools|luci-app-rtl9617c-fxs|openwrt-fttr|kmod-tyfza1-cane-fpga) ' "$folder"/*.manifest; then
+      echo '::error::Unexpected OLT or FXS package on TYFCA1'; exit 1
+    fi
+  fi
   cp "${upgrade[0]}" "$out/$name.itb"
   cp "${recovery[0]}" "$out/$name-Recovery.itb"
   for p in "${required[@]}"; do

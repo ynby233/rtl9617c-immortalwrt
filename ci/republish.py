@@ -23,7 +23,7 @@ def source_run(run_id):
     complete = any(all(results.get(f'{channel} · {board}') == 'success'
                        for channel in index.CHANNELS for board in boards) for boards in batches)
     require(results.get('release') == 'failure' and results.get('plan') == 'success' and complete,
-            'All three boards on both channels must have built before publication failed')
+            'All boards on both channels must have built before publication failed')
     return run
 
 
@@ -35,7 +35,7 @@ def release(run):
         lock = Path('artifacts') / f'result-{channel}-asic' / 'lock.json'
         plans[channel] = json.loads(lock.read_text())
         require(plans[channel]['ci'] == run['head_sha'], 'Wrong workflow revision')
-    # publish() checks the same lock and timestamp on all three boards per channel.
+    # publish() checks the same lock and timestamp on every board per channel.
     index.publish(tag, plans, run['id'], run['run_attempt'])
 
 

@@ -10,7 +10,8 @@ from datetime import datetime
 from pathlib import Path
 from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 
-BOARDS = ('asic', 'fpga', 'pt1570-h10-ct')
+OLT_BOARDS = ('asic', 'fpga')
+BOARDS = (*OLT_BOARDS, 'pt1570-h10-ct', 'tyfca1')
 CHANNELS = {'Upstream': 'master', 'Personal': 'personal'}
 REPO = os.getenv('GITHUB_REPOSITORY', '')
 
@@ -33,12 +34,17 @@ def sha(p):
 
 
 def board_name(device):
+    if device == 'tyfca1':
+        return 'tianyi,tyfca1-2p5g'
     if device == 'pt1570-h10-ct':
         return 'youhua,pt1570-h10-ct-2p5g'
+    require(device in OLT_BOARDS, 'Unknown board: ' + device)
     return 'tianyi,tyfza1-4ge' + ('-asic' if device == 'asic' else '')
 
 
 def filename(tag, channel, device):
+    if device == 'tyfca1':
+        return f'TYFCA1-2.5G-{tag}-{channel}.itb'
     if device == 'pt1570-h10-ct':
         return f'PT1570-H10-CT-2.5G-{tag}-{channel}.itb'
     return f'TYFZA1-4GE-{tag}-{channel}-{device.upper()}.itb'
@@ -90,8 +96,10 @@ def prepare(folder, tag, plans):
                 modules=(src/'submodules.txt').read_text()
                 for path,part in lock['components'].items():
                     require(f"{part['sha']} {path} " in modules, 'Incorrect submodule '+part['url'])
-                if device=='pt1570-h10-ct':
-                    require('kmod-tyfza1-cane-fpga ' not in manifest and 'openwrt-fttr ' not in manifest,'Unexpected FTTR on Youhua')
+                if device not in OLT_BOARDS:
+                    require('kmod-tyfza1-cane-fpga ' not in manifest and 'openwrt-fttr ' not in manifest,'Unexpected OLT on '+device)
+                    if device=='tyfca1':
+                        require('rtl9617c-pon-control ' in manifest and 'kmod-rtl9617c-fxs ' not in manifest,'Invalid TYFCA1 packages')
                 elif channel=='Personal':
                     require('openwrt-fttr ' in manifest and 'kmod-tyfza1-cane-fpga ' in manifest,'Missing FTTR')
                     status=(src/'patches/status.txt').read_text()
@@ -113,7 +121,7 @@ def prepare(folder, tag, plans):
                     if p.is_file() and p.suffix!='.itb':
                         pack(info,p,f'{channel}/{device}/'+p.relative_to(src).as_posix())
     assets=sorted(folder.glob('*.itb'))+sorted(folder.glob('*.zip'))
-    require(len(assets)==8,'Unexpected asset set')
+    require(len(assets)==len(BOARDS)*len(CHANNELS)+2,'Unexpected asset set')
     (folder/'SHA256SUMS').write_text(''.join(f'{sha(p)}  {p.name}\n' for p in assets))
     return assets+[folder/'SHA256SUMS']
 
@@ -126,7 +134,7 @@ def entry(tag, device, assets, path, run, attempt):
     # The old client validates tag and downloads via asset. New clients use
     # release_tag + filename and can fall back to the actual download URL.
     return dict(repo=REPO,channel='personal',device=device,board=board_name(device),
-                tag=tag if device=='pt1570-h10-ct' else 'tyf-personal-both-image-'+tag,release_tag=tag,filename=name,
+                tag='tyf-personal-both-image-'+tag if device in OLT_BOARDS else tag,release_tag=tag,filename=name,
                 asset=item['id'],sha256=sha(f),size=item['size'],run=run,attempt=attempt)
 
 
@@ -147,7 +155,7 @@ def publish(tag, plans, run, attempt):
     files=prepare(folder,tag,plans)
     target=release_target(plans)
     stamp=datetime.strptime(tag,'%Y%m%d-%H%M')
-    title='TYFZA1 4GE + PT1570-H10-CT 2.5G · '+stamp.strftime('%Y-%m-%d')
+    title='TYFZA1 4GE + PT1570-H10-CT 2.5G + TYFCA1 2.5G · '+stamp.strftime('%Y-%m-%d')
     parent=api('git/ref/heads/updates')['object']['sha']
     tree=api('git/commits/'+parent)['tree']['sha']
     entries={x['path'] for x in api('git/trees/'+tree)['tree']}
@@ -161,7 +169,9 @@ def publish(tag, plans, run, attempt):
         if d+'.json' in entries:
             require(read(d+'.json')['run']<run,'Refusing OTA rollback')
     assets_url=f'https://github.com/{REPO}/releases/download/{tag}/'
-    notes=['本批固件面向 Taurus 平台。升级前请核对板型并备份配置。友华仅限电信 CT 2.5G 版。本批镜像未经实机验证。','','| 版本 | TYFZA1 ASIC | TYFZA1 FPGA | PT1570-H10-CT |','|---|---|---|---|']
+    notes=['本批固件面向 Taurus 平台。升级前请核对板型并备份配置。友华仅限电信 CT 2.5G 版。本批镜像未经实机验证。',
+           'TYFCA1 2.5G 保留 GPON ONU 功能，默认光口为 WAN。用作 FTTR 从机需另配桥接。原厂系统勿直接写入升级镜像。',
+           '','| 版本 | TYFZA1 ASIC | TYFZA1 FPGA | PT1570-H10-CT | TYFCA1 2.5G |','|---|---|---|---|---|']
     for channel in CHANNELS:
         links=[f'[下载]({assets_url}{filename(tag,channel,d)})' for d in BOARDS]
         notes.append('| '+' | '.join(['上游原版' if channel=='Upstream' else '个人自用版']+links)+' |')
@@ -217,7 +227,7 @@ def publish(tag, plans, run, attempt):
     api('git/refs/heads/updates',dict(sha=commit['sha'],force=False),'PATCH')
     print(release['html_url'])
     # Only prune batches from this workflow; leave manual and foreign tags alone.
-    regular=[r for r in api('releases?per_page=60') if re.fullmatch('[0-9]{8}-[0-9]{4}',r['tag_name']) and not r['draft'] and not r['prerelease'] and r['name'].startswith(('TYFZA1 4GE · ','TYFZA1 4GE + PT1570-H10-CT 2.5G · ')) and f'github.com/{REPO}/actions/runs/' in r['body']]
+    regular=[r for r in api('releases?per_page=60') if re.fullmatch('[0-9]{8}-[0-9]{4}',r['tag_name']) and not r['draft'] and not r['prerelease'] and r['name'].startswith(('TYFZA1 4GE · ','TYFZA1 4GE + PT1570-H10-CT 2.5G · ','TYFZA1 4GE + PT1570-H10-CT 2.5G + TYFCA1 2.5G · ')) and f'github.com/{REPO}/actions/runs/' in r['body']]
     for r in sorted(regular,key=lambda i:i['tag_name'],reverse=True)[12:]:
         subprocess.run(['gh','release','delete',r['tag_name'],'-R',REPO,'--cleanup-tag','--yes'],check=True)
 

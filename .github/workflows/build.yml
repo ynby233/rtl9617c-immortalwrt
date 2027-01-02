@@ -14,14 +14,14 @@ on:
   workflow_dispatch:
     inputs:
       source:
-        description: release = six-image batch. master, personal, experimental/NAME, fix/NAME or wfo/experimental/NAME = artifacts only
+        description: release = eight-image batch. master, personal, experimental/NAME, fix/NAME or wfo/experimental/NAME = artifacts only
         type: string
         default: release
         required: true
       device:
-        description: 'both = TYFZA1 pair (or release batch), all = three boards on personal or master, otherwise one board'
+        description: 'both = TYFZA1 pair (or release batch), all = four boards on personal or master, otherwise one board'
         type: choice
-        options: [both, all, asic, fpga, pt1570-h10-ct]
+        options: [both, all, asic, fpga, pt1570-h10-ct, tyfca1]
       mode:
         description: 'image = firmware, wifi = drivers + WFO, wfo = WFO + PE, pe = radio only, fttr = TYFZA1 tools and packages. Use personal for tests.'
         type: choice
@@ -231,6 +231,14 @@ jobs:
           if-no-files-found: error
           overwrite: true
           retention-days: 14
+      - uses: actions/upload-artifact@v6
+        if: matrix.device == 'all' || matrix.device == 'tyfca1'
+        with:
+          name: result-${{ matrix.channel }}-tyfca1
+          path: out/tyfca1/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
       - name: Save native tools and cross compiler
         if: steps.keys.outputs.tc != '' && steps.tc.outputs.cache-hit != 'true' && (strategy.job-index == 0 || matrix.device == 'pt1570-h10-ct')
         uses: actions/cache/save@v5
@@ -298,7 +306,7 @@ jobs:
         with:
           pattern: result-*
           path: artifacts
-      - name: Verify six images and advance all three update feeds
+      - name: Verify eight images and advance all four update feeds
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.plan.outputs.tag }}
